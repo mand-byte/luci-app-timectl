@@ -4,9 +4,15 @@
 // into nft sets of table inet timectl. This module writes the nftset= lines.
 //
 // dnsmasq uses only ONE nftset line per looked-up name: the one with the
-// longest matching domain. So when "example.com" is in list A and
-// "video.example.com" is in list B, the line for video.example.com has to name
-// the sets of both lists. render_conf() works that out.
+// longest matching domain, and among equally long ones the line it read first.
+// So when "example.com" is in list A and "video.example.com" is in list B, the
+// line for video.example.com has to name the sets of both lists. render_conf()
+// works that out.
+//
+// The same holds across plugins: HomeProxy, for one, writes nftset lines of its
+// own into the same conf-dir. A name can only feed both plugins' sets when one
+// line names them all, so the lines written here also carry the foreign sets
+// (foreign_sets() collects them), and the file is named to be read first.
 'use strict';
 
 import * as fs from 'fs';
@@ -62,9 +68,15 @@ function set_spec(names) {
 	return join(',', map(names, (n) => `${match(n, /^[a-z]+([46])/)[1]}#inet#${TABLE}#${n}`));
 }
 
-// cfg.lists plus the resolver domains -> text of the dnsmasq config snippet
-export function render_conf(cfg, resolver_domains) {
+// cfg.lists plus the resolver domains -> { text, clashes }.
+// text is the dnsmasq config snippet. foreign maps a domain to the sets other
+// config files name for it ({ specs: { spec: true }, early }), see foreign_sets().
+// clashes lists domains for which a foreign line is read before ours and
+// therefore wins: for those our sets stay empty.
+export function render_conf(cfg, resolver_domains, foreign) {
 	let direct = {};   // domain -> { set name: true }
+
+	foreign ??= {};
 
 	function add(domain, sets) {
 		direct[domain] ??= {};
@@ -80,22 +92,53 @@ export function render_conf(cfg, resolver_domains) {
 	for (let d in resolver_domains)
 		add(d, [ 'dns4', 'dns6' ]);
 
-	// every domain inherits the sets of the listed domains it lies under
-	let groups = {};   // set spec -> [ domains ]
+	// A foreign domain below one of ours needs a line here as well: dnsmasq
+	// would otherwise pick the (longer) foreign line for it and skip our sets.
+	let targets = {};
 
-	for (let domain in sort(keys(direct))) {
+	for (let d in keys(direct))
+		targets[d] = true;
+
+	for (let d in keys(foreign)) {
+		let labels = split(d, '.');
+
+		for (let i = 1; i < length(labels); i++) {
+			if (direct[join('.', slice(labels, i))]) {
+				targets[d] = true;
+				break;
+			}
+		}
+	}
+
+	let groups = {};   // set spec -> [ domains ]
+	let clashes = [];
+
+	for (let domain in sort(keys(targets))) {
 		let labels = split(domain, '.');
 		let sets = {};
+		let theirs = null;
 
+		// every domain inherits the sets of the listed domains it lies under
 		for (let i = 0; i < length(labels); i++) {
-			let parent = direct[join('.', slice(labels, i))];
+			let parent = join('.', slice(labels, i));
 
-			if (parent)
-				for (let s in keys(parent))
+			if (direct[parent])
+				for (let s in keys(direct[parent]))
 					sets[s] = true;
+
+			// the one foreign line dnsmasq would have used for this name
+			theirs ??= foreign[parent];
 		}
 
+		theirs ??= foreign[''];
+
 		let spec = set_spec(sort(keys(sets)));
+
+		if (theirs)
+			spec += ',' + join(',', sort(keys(theirs.specs)));
+
+		if (foreign[domain]?.early)
+			push(clashes, domain);
 
 		groups[spec] ??= [];
 		push(groups[spec], domain);
@@ -119,58 +162,244 @@ export function render_conf(cfg, resolver_domains) {
 			out += `nftset=${line}/${spec}\n`;
 	}
 
-	return out;
+	return { text: out, clashes };
 };
 
-// The conf-dir of every dnsmasq instance, as /etc/init.d/dnsmasq computes it.
-export function conf_dirs(confdir) {
+export const CONF_NAME = '00-timectl.conf';      // sorts first: dnsmasq reads a conf-dir in alphabetical order
+
+const OLD_CONF_NAMES = [ 'timectl.conf' ];        // name used before 1.0.0-r2
+
+// Every dnsmasq instance with its conf-dir and generated main config file, as
+// /etc/init.d/dnsmasq computes them.
+export function instances(confdir, etcdir) {
 	let c = confdir ? cursor(confdir) : cursor();
-	let dirs = [];
+	let list = [];
 
 	c.load('dhcp');
 	c.foreach('dhcp', 'dnsmasq', (sec) => {
-		let dir = sec.confdir ?? `/tmp/dnsmasq.${sec['.name']}.d`;
+		let parts = split(sec.confdir ?? `/tmp/dnsmasq.${sec['.name']}.d`, ',');
 
-		dir = split(dir, ',')[0];
-
-		if (substr(dir, 0, 1) == '/')
-			push(dirs, dir);
+		if (substr(parts[0], 0, 1) == '/')
+			push(list, {
+				dir: parts[0],
+				filters: slice(parts, 1),
+				main: `${etcdir ?? '/var/etc'}/dnsmasq.conf.${sec['.name']}`
+			});
 	});
 	c.unload('dhcp');
 
-	return dirs;
+	return list;
 };
 
-export const CONF_NAME = 'timectl.conf';
+function has_suffix(name, suffixes) {
+	for (let s in suffixes)
+		if (length(name) > length(s) && substr(name, -length(s)) == s)
+			return true;
 
-// Writes (or with text == null removes) the snippet in every conf-dir.
-// Returns true when anything on disk changed, i.e. dnsmasq has to be restarted.
-export function sync_conf(dirs, text) {
-	let changed = false;
+	return false;
+}
 
-	for (let dir in dirs) {
-		let path = `${dir}/${CONF_NAME}`;
-		let cur = fs.readfile(path);
+// The files dnsmasq reads from a conf-dir, in the order it reads them.
+function conf_files(dir, filters) {
+	let only = [], skip = [], out = [];
 
-		if (text == null) {
-			if (cur != null) {
-				fs.unlink(path);
-				changed = true;
-			}
+	for (let f in filters) {
+		f = trim(f);
 
+		if (substr(f, 0, 1) == '*')
+			push(only, substr(f, 1));
+		else if (length(f))
+			push(skip, f);
+	}
+
+	for (let name in sort(fs.lsdir(dir) ?? [])) {
+		if (substr(name, 0, 1) == '.' || substr(name, -1) == '~' ||
+		    (substr(name, 0, 1) == '#' && substr(name, -1) == '#'))
+			continue;
+
+		if ((length(only) && !has_suffix(name, only)) || has_suffix(name, skip))
+			continue;
+
+		let st = fs.stat(`${dir}/${name}`);
+
+		if (st?.type == 'file')
+			push(out, { name, path: `${dir}/${name}`, sig: `${st.mtime}:${st.size}` });
+	}
+
+	return out;
+}
+
+let file_cache = {};      // path -> { sig, entries: [ [ domains, specs ] ], nested: [ conf-dir values ] }
+let foreign_cache = {};   // conf-dir -> { sig, map }
+
+// The nftset= and conf-dir= lines of one config file.
+function parse_file(file) {
+	let hit = file_cache[file.path];
+
+	if (hit?.sig == file.sig)
+		return hit;
+
+	let res = { sig: file.sig, entries: [], nested: [] };
+
+	for (let line in split(fs.readfile(file.path) ?? '', '\n')) {
+		let m = match(line, /^[ \t]*(nftset|conf-dir)[ \t]*=[ \t]*([^ \t].*)$/);
+
+		if (!m)
+			continue;
+
+		let val = trim(replace(m[2], /[ \t]#.*$/, ''));
+
+		if (m[1] == 'conf-dir') {
+			push(res.nested, val);
 			continue;
 		}
 
-		if (cur == text)
+		// nftset=/domain[/domain...]/set[,set...]
+		let parts = split(val, '/');
+		let n = length(parts);
+
+		if (n < 3 || length(parts[0]))
 			continue;
 
-		fs.mkdir(dir);
+		let specs = filter(map(split(parts[n - 1], ','), (x) => trim(x)), length);
 
-		let tmp = `${dir}/.${CONF_NAME}.tmp`;
+		if (length(specs))
+			push(res.entries, [ map(slice(parts, 1, n - 1), (d) => lc(trim(d))), specs ]);
+	}
 
-		if (fs.writefile(tmp, text) != null && fs.rename(tmp, path))
+	file_cache[file.path] = res;
+
+	return res;
+}
+
+// The nftset lines that other config files of this dnsmasq instance hold:
+// domain -> { specs: { "4#inet#fw4#some_set": true }, early }.
+// Read are the other files of the conf-dir, the directories they pull in with
+// conf-dir= (one level, which is how HomeProxy does it) and the main config
+// file. early marks lines dnsmasq reads before our file.
+export function foreign_sets(inst) {
+	let sources = [];   // [ parsed file, early ]
+	let sig = '';
+
+	function take(file, early) {
+		let parsed = parse_file(file);
+
+		push(sources, [ parsed, early ]);
+		sig += `${file.path}:${file.sig}:${early};`;
+
+		return parsed;
+	}
+
+	for (let file in conf_files(inst.dir, inst.filters)) {
+		if (file.name == CONF_NAME || index(OLD_CONF_NAMES, file.name) >= 0)
+			continue;
+
+		let early = (file.name < CONF_NAME);
+
+		for (let val in take(file, early).nested) {
+			let parts = split(val, ',');
+
+			if (parts[0] == inst.dir)
+				continue;
+
+			for (let sub in conf_files(parts[0], slice(parts, 1)))
+				take(sub, early);
+		}
+	}
+
+	// the main config names the conf-dir before its own nftset lines (from
+	// "config ipset" sections), so those are read after our file
+	let st = fs.stat(inst.main);
+
+	if (st?.type == 'file')
+		take({ path: inst.main, sig: `${st.mtime}:${st.size}` }, false);
+
+	let hit = foreign_cache[inst.dir];
+
+	if (hit?.sig == sig)
+		return hit.map;
+
+	let res = {};
+
+	for (let src in sources) {
+		for (let entry in src[0].entries) {
+			for (let d in entry[0]) {
+				res[d] ??= { specs: {}, early: false };
+
+				for (let s in entry[1])
+					res[d].specs[s] = true;
+
+				if (src[1])
+					res[d].early = true;
+			}
+		}
+	}
+
+	foreign_cache[inst.dir] = { sig, map: res };
+
+	return res;
+};
+
+// Brings our snippet in one conf-dir up to date. Returns true when the file changed.
+function write_conf(dir, text) {
+	let path = `${dir}/${CONF_NAME}`;
+	let changed = false;
+
+	for (let old in OLD_CONF_NAMES) {
+		if (fs.stat(`${dir}/${old}`)) {
+			fs.unlink(`${dir}/${old}`);
+			changed = true;
+		}
+	}
+
+	if (text == null) {
+		if (fs.stat(path)) {
+			fs.unlink(path);
+			changed = true;
+		}
+
+		return changed;
+	}
+
+	if (fs.readfile(path) == text)
+		return changed;
+
+	fs.mkdir(dir);
+
+	let tmp = `${dir}/.${CONF_NAME}.tmp`;
+
+	if (fs.writefile(tmp, text) != null && fs.rename(tmp, path))
+		changed = true;
+
+	return changed;
+}
+
+// Writes the snippet for every dnsmasq instance. Returns { changed, clashes }:
+// changed when anything on disk changed, i.e. dnsmasq has to be restarted.
+export function sync(insts, cfg, resolver_domains) {
+	let changed = false;
+	let clashes = {};
+
+	for (let inst in insts) {
+		let res = render_conf(cfg, resolver_domains, foreign_sets(inst));
+
+		for (let d in res.clashes)
+			clashes[d] = true;
+
+		if (write_conf(inst.dir, res.text))
 			changed = true;
 	}
+
+	return { changed, clashes: sort(keys(clashes)) };
+};
+
+// Removes the snippet everywhere. Returns true when a file was removed.
+export function remove(insts) {
+	let changed = false;
+
+	for (let inst in insts)
+		if (write_conf(inst.dir, null))
+			changed = true;
 
 	return changed;
 };

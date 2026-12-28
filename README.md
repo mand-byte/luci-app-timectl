@@ -15,17 +15,17 @@
 
 前提：路由器是 OpenWrt 25.12，能上网（要从官方源下载依赖）。
 
-1. 把 `dist/luci-app-timectl-1.0.0-r1.apk` 传到路由器（地址换成你路由器的）：
+1. 把 `dist/luci-app-timectl-1.0.0-r2.apk` 传到路由器（地址换成你路由器的）：
 
    ```sh
-   scp -O dist/luci-app-timectl-1.0.0-r1.apk root@192.168.1.1:/tmp/
+   scp -O dist/luci-app-timectl-1.0.0-r2.apk root@192.168.1.1:/tmp/
    ```
 
 2. SSH 登录路由器执行：
 
    ```sh
    apk update
-   apk add --allow-untrusted --cache-dir /tmp/apk-cache --cache-predownload /tmp/luci-app-timectl-1.0.0-r1.apk
+   apk add --allow-untrusted --cache-dir /tmp/apk-cache --cache-predownload /tmp/luci-app-timectl-1.0.0-r2.apk
    rm -rf /tmp/apk-cache
    ```
 
@@ -37,6 +37,8 @@
 3. 刷新 LuCI，菜单在“服务 → 上网管控”。装完默认**没有启用**，不会改变任何上网行为。
 
 4. 先看一眼“系统 → 系统 → 时区”对不对。时间段按路由器的本地时间算，状态页会显示路由器当前时间。
+
+升级到新版本用同一条 `apk add` 命令装新的安装包即可，设置保留。
 
 ## 怎么配
 
@@ -75,6 +77,7 @@
 - “拦黑名单”模式下另外拦掉 DNS-over-TLS（853 端口）和一批公共 DNS / DoH 服务器（列表在 `/usr/share/timectl/resolvers.list`，可以自己加）。
 - “只通白名单”和“断网”模式下，设备访问不了路由器自己的管理页面和其他端口。
 - 每天 04:30 清空一次记下的 IP 并让 dnsmasq 清缓存，避免失效的 IP 越积越多。
+- 和别的插件共存：dnsmasq 对一个域名只认一条名单配置。别的插件（比如 HomeProxy 的 gfwlist 模式或自定义代理域名）也给同一个域名写了名单时，本插件会把对方的集合一并写进自己的那条配置（`00-timectl.conf`，排在最前先被读取），两边都照常生效。对方的名单变了，一分钟内自动跟上。如果有配置文件排在它前面又列了同一个域名，状态页会提示。
 
 **绑定**
 - 按 MAC 绑定时，这台设备的 IPv4 和 IPv6 都受管。
@@ -92,7 +95,7 @@
 - 白名单按 IP 放行，和白名单网站共用 IP 的其他网站也能通。
 - 白名单时段里，如果系统的联网检测域名不在名单里，平板可能显示“已连接但无法上网”，个别系统会因此自动换别的 Wi-Fi。遇到的话把该品牌的检测域名加进白名单。
 - 设备换 MAC（随机 MAC）就不再匹配按 MAC 绑定的规则，要靠“未绑定的设备”兜底。
-- 域名名单依赖路由器自带的 dnsmasq 做 DNS。如果 53 端口交给了 AdGuard Home、SmartDNS 或代理插件，名单不会生效。
+- 域名名单依赖路由器自带的 dnsmasq 做 DNS。如果 53 端口交给了 AdGuard Home、SmartDNS 之类，名单不会生效。HomeProxy 这种仍由 dnsmasq 监听 53 端口、只是把上游指向自己的插件不受影响。
 - 路由器重启后、NTP 对上时之前的那几秒，按重启前的时间判断。
 - 硬件流量分载（hardware flow offloading）下，每日时长的流量统计取决于硬件是否上报计数。
 
@@ -156,22 +159,26 @@ sh build-apk.sh
 
 ## 测试
 
-**没有在真路由器上跑过。** 做过的测试都在 `tests/`，用的是真实的 nftables 1.1.6、dnsmasq 2.91（都和 25.12.4 同版本）、conntrack 1.4.8 和按 25.12.4 固定版本编译的 ucode，跑在普通 Linux 上：
+**没有在真路由器上跑过，完整的固件编译也没跑过。** 做过的测试都在 `tests/`，用的是真实的 nftables 1.1.6、dnsmasq 2.91（都和 25.12.4 同版本）、conntrack 1.4.8 和按 25.12.4 固定版本编译的 ucode，跑在普通 Linux 上：
 
 | 测试 | 内容 | 结果 |
 | --- | --- | --- |
-| `run-tests.sh` | 用网络命名空间搭“路由器 + 三台设备 + 外网”，逐项检查四种模式、DNS 转向、到点切断、每日时长、时间段重叠、重载、自愈、停用清理 | 106 项全过（带 IPv6，6.8 内核虚拟机） |
+| `run-tests.sh` | 用网络命名空间搭“路由器 + 三台设备 + 外网”，逐项检查四种模式、DNS 转向、到点切断、每日时长、时间段重叠、和别的插件的 dnsmasq 名单共存、重载、自愈、停用清理 | 119 项全过（带 IPv6，6.8 内核虚拟机） |
 | `offload-test.sh` | 同样的网络加上 fw4 式的软件流量分载：到点仍能切断已分载的连接，已分载的流量仍计入时长 | 11 项全过（同一虚拟机） |
-| `luci-harness.js` | 在 jsdom 里用 LuCI 自己的前端代码（openwrt-25.12 分支 74927c2）加载两个页面，检查渲染、添加、校验和保存 | 37 项全过 |
+| `luci-harness.js` | 在 jsdom 里用 LuCI 自己的前端代码（openwrt-25.12 分支 74927c2）加载两个页面，检查渲染、添加、校验和保存；原样和经 LuCI 编译时的压缩工具处理后各跑一遍 | 37 项全过 |
 
-另外用 apk-tools 3.0.5 模拟过安装和卸载（假的软件源）：安装时 `dnsmasq` 被换成 `dnsmasq-full`、依赖一并装上、原有 `/etc/config/dhcp` 保留；卸载时插件和它带来的依赖被移除。
+另外做过的核对：
+
+- 用 apk-tools 3.0.5 和假的软件源模拟安装、升级和卸载：安装时 `dnsmasq` 被换成 `dnsmasq-full`、依赖一并装上、原有 `/etc/config/dhcp` 保留；卸载时插件和它带来的依赖被移除。
+- 在 OpenWrt v25.12.4 源码树里（软件源按固件编译流程配置）：`make defconfig` 后插件和依赖保持选中，单独编译本包得到的内容和 `dist/` 里的安装包一致。
+- 和 HomeProxy 的配合只按它的源码核对过（DNS 劫持同样指向 dnsmasq，转发规则排在本插件的过滤之后），名单共存用一个模拟的“另一个插件”测过，没有和真的 HomeProxy 一起跑过。
 
 没有验证过的（都要在真路由器上才能确认）：
 
 - 服务脚本在 procd 下的启动、停止、开机自启，以及对时后的触发脚本；
-- 从官方软件源真实安装（包括替换 dnsmasq 的过程）；
+- 从官方软件源真实安装（包括替换 dnsmasq 的过程）、完整的固件编译；
 - LuCI 页面在真浏览器、真 rpcd 权限下的表现；
 - 路由器的 6.12 内核（测试用的是 6.8 和 6.18 内核）；
-- 硬件流量分载。
+- 和 HomeProxy、TurboACC 同时运行，硬件流量分载。
 
 所以第一次启用时建议先只绑一台设备试，确认无误再加别的。

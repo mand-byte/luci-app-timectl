@@ -306,6 +306,56 @@ is "table rebuilt after removal"           "$(state_of tablet)" "jump w_study"
 is "and enforcing again"                   "$(http tablet http://video.test/)" "000"
 is "listed site works after rebuild"       "$(http tablet http://study.test/)" "200"
 
+echo "== another plugin lists the same domains in dnsmasq (as HomeProxy does)"
+# dnsmasq feeds a name's addresses to the sets of ONE nftset line only. The
+# other plugin's lines sit in a directory its own file pulls in.
+has() { rt nft list set inet "$1" "$2" 2>/dev/null | grep -c "$3"; }
+rt nft -f - <<-'EOF'
+	table inet other {
+		set s4 { type ipv4_addr; }
+		set c4 { type ipv4_addr; }
+		set t4 { type ipv4_addr; }
+		set o4 { type ipv4_addr; }
+		set m4 { type ipv4_addr; }
+		set e4 { type ipv4_addr; }
+	}
+EOF
+mkdir -p "$T/dnsmasq.d/dnsmasq-other.d"
+cat > "$T/dnsmasq.d/dnsmasq-other.d/lists.conf" <<-'EOF'
+	server=/study.test/203.0.113.254
+	nftset=/study.test/4#inet#other#s4
+	nftset=/cdn.study.test/4#inet#other#c4
+	nftset=/google/4#inet#other#t4
+	nftset=/other.test/4#inet#other#o4
+EOF
+echo "conf-dir=$T/dnsmasq.d/dnsmasq-other.d" > "$T/dnsmasq.d/dnsmasq-other.conf"
+echo "nftset=/video.test/4#inet#other#m4" >> "$T/etc/dnsmasq.conf.main"     # like a "config ipset" section
+tc tick >/dev/null
+is "dnsmasq restarted for the merged lines" "$(tail -1 "$T/dnsmasq-init.log" | awk '{print $2}')" "restart"
+rt nft flush set inet timectl l4_study; rt nft flush set inet timectl l4_video
+for n in study.test cdn.study.test video.test other.test dns.google; do lookup tablet $n 192.168.77.1 >/dev/null; done
+is "same domain: our set is filled"            "$(has timectl l4_study 198.51.100.10)" "1"
+is "same domain: and so is the other plugin's" "$(has other s4 198.51.100.10)" "1"
+is "their subdomain: their set"                "$(has other c4 198.51.100.11)" "1"
+is "their subdomain: ours too (parent listed)" "$(has timectl l4_study 198.51.100.11)" "1"
+is "their parent domain: their set is filled"  "$(has other t4 8.8.8.8)" "1"
+is "same domain in the main config: ours"      "$(has timectl l4_video 198.51.100.20)" "1"
+is "same domain in the main config: theirs"    "$(has other m4 198.51.100.20)" "1"
+is "names we do not list stay theirs alone"    "$(has other o4 198.51.100.30)" "1"
+is "no clash reported"                         "$(tc status | grep -c '另一份配置')" "0"
+
+echo "   a file that dnsmasq reads before ours wins: say so"
+echo "nftset=/video.test/4#inet#other#e4" > "$T/dnsmasq.d/0-early.conf"
+tc tick >/dev/null
+is "clash shown on the status page"        "$(tc status | grep -c 'video.test 在 dnsmasq 的另一份配置')" "1"
+
+rm -rf "$T/dnsmasq.d/dnsmasq-other.d" "$T/dnsmasq.d/dnsmasq-other.conf" "$T/dnsmasq.d/0-early.conf"
+echo "conf-dir=$T/dnsmasq.d" > "$T/etc/dnsmasq.conf.main"
+tc tick >/dev/null
+is "their lines gone: ours back to plain"  "$(grep -c 'inet#other' "$T/dnsmasq.d/00-timectl.conf")" "0"
+is "clash warning gone"                    "$(tc status | grep -c '另一份配置')" "0"
+rt nft delete table inet other
+
 echo "== overlapping lists: a name gets the sets of every list it falls under"
 EXTRA="$EXTRA
 

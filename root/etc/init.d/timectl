@@ -19,14 +19,17 @@ is_enabled() {
 # Remove every trace from the running system: the nft table and the dnsmasq
 # snippet. Used whenever the daemon is not (or no longer) running.
 cleanup() {
-	local dir changed=0
+	local dir name changed=0
 
 	nft delete table inet timectl 2>/dev/null
 
+	# 00-timectl.conf is the snippet, timectl.conf its name before 1.0.0-r2
 	for dir in /tmp/dnsmasq*.d $(uci -q show dhcp | sed -n "s/^dhcp\.[^.]*\.confdir='\([^',]*\).*/\1/p"); do
-		[ -f "$dir/timectl.conf" ] || continue
-		rm -f "$dir/timectl.conf"
-		changed=1
+		for name in 00-timectl.conf timectl.conf; do
+			[ -f "$dir/$name" ] || continue
+			rm -f "$dir/$name"
+			changed=1
+		done
 	done
 
 	[ "$changed" = 1 ] && /etc/init.d/dnsmasq restart >/dev/null 2>&1

@@ -58,9 +58,11 @@ dnsmasq_init() { # the stand-in for /etc/init.d/dnsmasq on the router
 	restart)
 		[ -f \$pidfile ] && kill \$(cat \$pidfile) 2>/dev/null
 		sleep 0.3
-		ip netns exec tc-rt dnsmasq --conf-file=/dev/null --no-hosts --no-resolv \\
+		# like OpenWrt: one generated config file that names the conf-dir first
+		# and holds the nftset lines of "config ipset" sections after it
+		ip netns exec tc-rt dnsmasq --conf-file=$T/etc/dnsmasq.conf.main --no-hosts --no-resolv \\
 			--server=203.0.113.254 --listen-address=192.168.77.1,fd77::1 --bind-interfaces \\
-			--conf-dir=$T/dnsmasq.d --pid-file=\$pidfile --log-facility=$T/dnsmasq.log --log-queries \\
+			--pid-file=\$pidfile --log-facility=$T/dnsmasq.log --log-queries \\
 			--cache-size=1000 </dev/null >/dev/null 2>&1
 		sleep 0.3
 		;;
@@ -74,7 +76,8 @@ dnsmasq_init() { # the stand-in for /etc/init.d/dnsmasq on the router
 
 tb_up() {
 	tb_down
-	mkdir -p "$T"/{uci,run,state,dnsmasq.d,www}
+	mkdir -p "$T"/{uci,run,state,dnsmasq.d,www,etc}
+	echo "conf-dir=$T/dnsmasq.d" > "$T/etc/dnsmasq.conf.main"
 	: > "$T/pids"
 
 	for ns in $NS_ALL; do ip netns add "$ns"; done
@@ -176,7 +179,7 @@ tb_up() {
 tc_start() {
 	TIMECTL_UCI_DIR="$T/uci" TIMECTL_RUN_DIR="$T/run" TIMECTL_STATE_DIR="$T/state" \
 	TIMECTL_SHARE_DIR="$SRC/root/usr/share/timectl" TIMECTL_UBUS_SOCKET="$T/ubus.sock" \
-	TIMECTL_DNSMASQ_INIT="$T/dnsmasq-init" TIMECTL_FAKE_NOW_FILE="$T/now" \
+	TIMECTL_DNSMASQ_INIT="$T/dnsmasq-init" TIMECTL_DNSMASQ_ETC="$T/etc" TIMECTL_FAKE_NOW_FILE="$T/now" \
 	ip netns exec tc-rt ucode -S -L "$SRC/root/usr/share/ucode/*.uc" "$SRC/root/usr/share/timectl/main.uc" \
 		>> "$T/daemon.log" 2>&1 &
 	echo $! > "$T/daemon.pid"

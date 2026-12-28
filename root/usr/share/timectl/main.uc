@@ -23,6 +23,7 @@ const STATE_DIR    = getenv('TIMECTL_STATE_DIR') ?? '/etc/timectl';
 const SHARE_DIR    = getenv('TIMECTL_SHARE_DIR') ?? '/usr/share/timectl';
 const UBUS_SOCK    = getenv('TIMECTL_UBUS_SOCKET');
 const DNSMASQ_INIT = getenv('TIMECTL_DNSMASQ_INIT') ?? '/etc/init.d/dnsmasq';
+const DNSMASQ_ETC  = getenv('TIMECTL_DNSMASQ_ETC') ?? '/var/etc';
 const FAKE_NOW     = getenv('TIMECTL_FAKE_NOW_FILE');
 
 const STATE_FILE   = `${STATE_DIR}/state.json`;
@@ -49,7 +50,8 @@ let health = {
 	conntrack: false,
 	offload: false,
 	lan: [],
-	errors: []
+	errors: [],
+	clashes: []
 };
 
 function log(msg) {
@@ -336,7 +338,7 @@ function static_hosts(rule) {
 function remove_everything() {
 	run(`nft delete table inet ${ruleset.TABLE}`);
 
-	if (dns.sync_conf(dns.conf_dirs(UCI_DIR), null))
+	if (dns.remove(dns.instances(UCI_DIR, DNSMASQ_ETC)))
 		run(`${DNSMASQ_INIT} restart`);
 
 	health.table = false;
@@ -344,12 +346,29 @@ function remove_everything() {
 	info = {};
 }
 
+// Writes the dnsmasq snippet; true when it changed and dnsmasq needs a restart.
+// The snippet also depends on what other plugins put into the conf-dir, so
+// this runs on every tick, not only when our own settings change.
+function write_dnsmasq_conf() {
+	let insts = dns.instances(UCI_DIR, DNSMASQ_ETC);
+
+	if (!health.nftset) {
+		health.clashes = [];
+
+		return dns.remove(insts);
+	}
+
+	let res = dns.sync(insts, cfg, resolvers.domains);
+
+	health.clashes = res.clashes;
+
+	return res.changed;
+}
+
 function sync_dnsmasq(fresh_sets) {
 	health.nftset = dns.has_nftset();
 
-	let text = health.nftset ? dns.render_conf(cfg, resolvers.domains) : null;
-
-	if (dns.sync_conf(dns.conf_dirs(UCI_DIR), text)) {
+	if (write_dnsmasq_conf()) {
 		// new nftset lines only take effect after a restart, which also empties
 		// the DNS cache so every listed name is looked up (and recorded) again
 		run(`${DNSMASQ_INIT} restart`);
@@ -715,7 +734,7 @@ function tick() {
 	// 4. housekeeping
 	if (!health.nftset)
 		sync_dnsmasq(false);
-	else if (dns.sync_conf(dns.conf_dirs(UCI_DIR), dns.render_conf(cfg, resolvers.domains)))
+	else if (write_dnsmasq_conf())
 		run(`${DNSMASQ_INIT} restart`);
 
 	maintenance(lt);
@@ -790,7 +809,10 @@ function status() {
 		offload: health.offload,
 		lan: health.lan,
 		errors: health.errors,
-		warnings: cfg?.warnings ?? [],
+		warnings: [
+			...(cfg?.warnings ?? []),
+			...map(health.clashes ?? [], (d) => `域名 ${d} 在 dnsmasq 的另一份配置里也有名单，而且那份先被读取，这里对它的名单不会生效`)
+		],
 		rules
 	};
 }
