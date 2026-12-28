@@ -1,0 +1,870 @@
+#!/usr/bin/ucode -S
+// timectl daemon.
+//
+// Once a minute it works out, for every device rule, which mode applies right
+// now (time slots and daily allowance), switches the rule's nft chain when the
+// mode changed, cuts the connections that were open under the old mode, and
+// counts the time used against the daily allowance.
+'use strict';
+
+import * as fs from 'fs';
+import * as uloop from 'uloop';
+import * as ubus from 'ubus';
+import { cursor } from 'uci';
+import * as config from 'timectl.config';
+import * as sched from 'timectl.schedule';
+import * as ruleset from 'timectl.ruleset';
+import * as dns from 'timectl.dns';
+
+// The environment overrides exist for the test suite only.
+const UCI_DIR      = getenv('TIMECTL_UCI_DIR');
+const RUN_DIR      = getenv('TIMECTL_RUN_DIR') ?? '/var/run/timectl';
+const STATE_DIR    = getenv('TIMECTL_STATE_DIR') ?? '/etc/timectl';
+const SHARE_DIR    = getenv('TIMECTL_SHARE_DIR') ?? '/usr/share/timectl';
+const UBUS_SOCK    = getenv('TIMECTL_UBUS_SOCKET');
+const DNSMASQ_INIT = getenv('TIMECTL_DNSMASQ_INIT') ?? '/etc/init.d/dnsmasq';
+const FAKE_NOW     = getenv('TIMECTL_FAKE_NOW_FILE');
+
+const STATE_FILE   = `${STATE_DIR}/state.json`;
+const SIGS_FILE    = `${RUN_DIR}/lists.json`;
+const SAVE_EVERY   = 300;    // seconds between writes of the usage file to flash
+const MAINT_MINUTE = 270;    // 04:30, forget the addresses learned for the domain lists
+const TICK_CAP     = 90;     // longest stretch one tick may add to the allowance
+
+let bus = null;
+let cfg = null;
+let resolvers = { domains: [], ip4: [], ip6: [] };
+let applied = {};            // rule -> { key, mode, counted } as loaded into nft
+let info = {};               // rule -> what the status page shows
+let usage = { day: null, used: {} };
+let usage_dirty = false;
+let usage_saved = 0;
+let acct = {};               // rule -> connection byte counts of the last tick
+let seen = {};               // rule -> addresses whose connections were already cut
+let maint_day = null;
+let tick_timer = null;
+let health = {
+	table: false,
+	nftset: false,
+	conntrack: false,
+	offload: false,
+	lan: [],
+	errors: []
+};
+
+function log(msg) {
+	warn(`timectl: ${msg}\n`);
+}
+
+function now_epoch() {
+	if (FAKE_NOW) {
+		let v = int(trim(fs.readfile(FAKE_NOW) ?? ''));
+
+		if (v == v && v > 0)
+			return v;
+	}
+
+	return time();
+}
+
+function run(cmd) {
+	let p = fs.popen(`${cmd} 2>&1`, 'r');
+
+	if (!p)
+		return { code: -1, out: '' };
+
+	let out = p.read('all') ?? '';
+	let code = p.close();
+
+	return { code, out };
+}
+
+function have_cmd(name) {
+	for (let dir in split(getenv('PATH') ?? '/usr/sbin:/usr/bin:/sbin:/bin', ':'))
+		if (fs.access(`${dir}/${name}`, 'x'))
+			return true;
+
+	return false;
+}
+
+function write_atomic(path, text) {
+	let tmp = `${path}.tmp`;
+
+	return fs.writefile(tmp, text) != null && fs.rename(tmp, path);
+}
+
+function read_json(path) {
+	let text = fs.readfile(path);
+
+	if (text == null)
+		return null;
+
+	try {
+		return json(text);
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+// --- nft helpers ---
+
+function nft_apply(script) {
+	let path = `${RUN_DIR}/apply.nft`;
+
+	if (fs.writefile(path, script) == null)
+		return { ok: false, out: `cannot write ${path}` };
+
+	let res = run(`nft -f ${path}`);
+
+	return { ok: res.code == 0, out: trim(res.out) };
+}
+
+function table_exists() {
+	return run(`nft list chain inet ${ruleset.TABLE} pre`).code == 0;
+}
+
+function elem_value(e) {
+	if (type(e) == 'string')
+		return e;
+
+	if (type(e) == 'object' && e.elem != null)
+		return elem_value(e.elem.val);
+
+	return null;
+}
+
+// Current elements of the named sets: { name: [ values ] }. Missing sets are skipped.
+function read_sets(names) {
+	let result = {};
+
+	for (let name in names) {
+		let res = run(`nft -j list set inet ${ruleset.TABLE} ${name}`);
+
+		if (res.code != 0)
+			continue;
+
+		let doc = null;
+
+		try {
+			doc = json(res.out);
+		}
+		catch (e) {
+			continue;
+		}
+
+		for (let obj in doc?.nftables) {
+			if (obj?.set?.name != name)
+				continue;
+
+			let vals = [];
+
+			for (let e in obj.set.elem) {
+				let v = elem_value(e);
+
+				if (v != null && match(v, /^[0-9A-Fa-f:.]+$/))
+					push(vals, v);
+			}
+
+			result[name] = vals;
+		}
+	}
+
+	return result;
+}
+
+// --- connections ---
+
+function cut_connections(ip) {
+	if (!health.conntrack || !match(ip, /^[0-9A-Fa-f:.]+$/))
+		return;
+
+	let fam = (index(ip, ':') >= 0) ? 'ipv6' : 'ipv4';
+
+	run(`conntrack -D -f ${fam} -s ${ip}`);
+	run(`conntrack -D -f ${fam} --reply-src ${ip}`);
+}
+
+// Byte counts of the connections a device has open: { conns: { key: bytes }, counted: bool }
+function read_connections(ips) {
+	let conns = {};
+	let counted = true;
+
+	for (let ip in ips) {
+		if (!match(ip, /^[0-9A-Fa-f:.]+$/))
+			continue;
+
+		let fam = (index(ip, ':') >= 0) ? 'ipv6' : 'ipv4';
+		let p = fs.popen(`conntrack -L -f ${fam} -s ${ip} 2>/dev/null`, 'r');
+
+		if (!p)
+			continue;
+
+		for (let line = p.read('line'); length(line); line = p.read('line')) {
+			let tokens = split(trim(line), /[ \t]+/);
+			let key = [ tokens[0] ];
+			let bytes = 0, has_bytes = false, in_key = false, key_done = false;
+
+			for (let tok in tokens) {
+				if (substr(tok, 0, 6) == 'bytes=') {
+					bytes += +substr(tok, 6);
+					has_bytes = true;
+				}
+
+				if (key_done)
+					continue;
+
+				if (substr(tok, 0, 4) == 'src=') {
+					if (in_key)
+						key_done = true;
+					else
+						in_key = true;
+				}
+				else if (in_key && (substr(tok, 0, 8) == 'packets=' || substr(tok, 0, 1) == '[')) {
+					key_done = true;
+				}
+
+				if (in_key && !key_done)
+					push(key, tok);
+			}
+
+			if (!in_key)
+				continue;
+
+			if (!has_bytes)
+				counted = false;
+
+			conns[join(' ', key)] = bytes;
+		}
+
+		p.close();
+	}
+
+	return { conns, counted };
+}
+
+// --- usage (daily allowance) ---
+
+function load_usage() {
+	let st = read_json(STATE_FILE);
+
+	if (type(st) == 'object' && type(st.day) == 'string' && type(st.used) == 'object')
+		usage = { day: st.day, used: st.used };
+
+	usage_saved = clock(true)[0];
+}
+
+function save_usage(force) {
+	let mono = clock(true)[0];
+
+	if (!usage_dirty || (!force && mono - usage_saved < SAVE_EVERY))
+		return;
+
+	fs.mkdir(STATE_DIR);
+
+	if (write_atomic(STATE_FILE, sprintf('%J\n', { day: usage.day, used: usage.used }))) {
+		usage_dirty = false;
+		usage_saved = mono;
+	}
+}
+
+function roll_day(now) {
+	let key = sched.day_key(now, cfg.reset_min);
+
+	if (usage.day == null) {
+		usage.day = key;
+		usage_dirty = true;
+	}
+	else if (key > usage.day) {
+		// a new day: everybody gets the full allowance again
+		usage = { day: key, used: {} };
+		acct = {};
+		usage_dirty = true;
+		save_usage(true);
+	}
+
+	// key < usage.day: the clock is behind (router just booted, no time sync
+	// yet). Keep what was counted instead of handing out a fresh allowance.
+}
+
+// --- configuration ---
+
+function managed_rules() {
+	return filter(cfg?.rules ?? [], (r) => !config.is_trivial(r));
+}
+
+function lan_devices() {
+	let devs = [];
+
+	for (let ifname in cfg.interfaces) {
+		let st = bus?.call(`network.interface.${ifname}`, 'status');
+		let dev = st?.l3_device ?? st?.device;
+
+		if (!dev) {
+			let c = UCI_DIR ? cursor(UCI_DIR) : cursor();
+
+			c.load('network');
+			dev = c.get('network', ifname, 'device') ?? c.get('network', ifname, 'ifname');
+			c.unload('network');
+		}
+
+		if (type(dev) == 'string' && length(dev) <= 15 && match(dev, /^[A-Za-z0-9_.@-]+$/) && index(devs, dev) < 0)
+			push(devs, dev);
+	}
+
+	return devs;
+}
+
+function list_signature(list) {
+	return join(' ', sort(slice(list.domains)));
+}
+
+function rule_addresses(rule, sets) {
+	let ips = [];
+
+	for (let name in ruleset.addr_sets(rule.sid))
+		for (let ip in (sets[name] ?? []))
+			push(ips, ip);
+
+	return ips;
+}
+
+function static_hosts(rule) {
+	return map(filter(rule.nets, (n) => n.bits == (n.family == 4 ? 32 : 128)), (n) => n.text);
+}
+
+function remove_everything() {
+	run(`nft delete table inet ${ruleset.TABLE}`);
+
+	if (dns.sync_conf(dns.conf_dirs(UCI_DIR), null))
+		run(`${DNSMASQ_INIT} restart`);
+
+	health.table = false;
+	applied = {};
+	info = {};
+}
+
+function sync_dnsmasq(fresh_sets) {
+	health.nftset = dns.has_nftset();
+
+	let text = health.nftset ? dns.render_conf(cfg, resolvers.domains) : null;
+
+	if (dns.sync_conf(dns.conf_dirs(UCI_DIR), text)) {
+		// new nftset lines only take effect after a restart, which also empties
+		// the DNS cache so every listed name is looked up (and recorded) again
+		run(`${DNSMASQ_INIT} restart`);
+	}
+	else if (fresh_sets && health.nftset) {
+		// sets were emptied: make dnsmasq forget its cache, it only records
+		// addresses when it asks upstream
+		run(`${DNSMASQ_INIT} reload`);
+	}
+}
+
+function evaluate(rule, lt) {
+	return sched.effective(rule, lt.wday, lt.hour * 60 + lt.min, usage.used[rule.sid] ?? 0);
+}
+
+function describe(rule, st, lt) {
+	let nx = sched.next_change(rule, lt.wday, lt.hour * 60 + lt.min);
+	let prev = info[rule.sid] ?? {};
+
+	let names = (sids) => map(sids, (sid) => cfg.lists[sid]?.name ?? sid);
+
+	info[rule.sid] = {
+		sid: rule.sid,
+		name: rule.name,
+		others: rule.others,
+		mode: st.mode,
+		whites: names(st.whites),
+		blacks: names(st.blacks),
+		src: st.src,
+		counted: st.counted,
+		quota_min: rule.quota_sec / 60,
+		next: nx,
+		addrs: prev.addrs ?? [],
+		active: st.counted ? (prev.active ?? false) : false,
+		bytes: st.counted ? (prev.bytes ?? 0) : 0
+	};
+}
+
+// Build the whole table from the configuration and load it in one transaction.
+function full_apply() {
+	let now = now_epoch();
+	let lt = localtime(now);
+
+	health.errors = [];
+	health.conntrack = have_cmd('conntrack');
+	health.lan = lan_devices();
+
+	let c = UCI_DIR ? cursor(UCI_DIR) : cursor();
+
+	c.load('firewall');
+	health.offload = false;
+	c.foreach('firewall', 'defaults', (sec) => {
+		if (sec.flow_offloading == '1')
+			health.offload = true;
+	});
+	c.unload('firewall');
+
+	if (!length(health.lan)) {
+		push(health.errors, `找不到受管网络 (${join(', ', cfg.interfaces)}) 对应的网络设备，管控没有生效`);
+		remove_everything();
+
+		return false;
+	}
+
+	if (fs.readfile('/proc/sys/net/netfilter/nf_conntrack_acct') == '0\n')
+		fs.writefile('/proc/sys/net/netfilter/nf_conntrack_acct', '1\n');
+
+	roll_day(now);
+
+	let rules = managed_rules();
+	let states = {};
+
+	for (let rule in rules)
+		states[rule.sid] = evaluate(rule, lt);
+
+	// Keep what the running table has learned where it is still valid.
+	let sigs = { '.resolvers': join(' ', resolvers.ip4) + ' ' + join(' ', resolvers.ip6) + ' ' + join(' ', resolvers.domains) };
+	let old_sigs = read_json(SIGS_FILE) ?? {};
+	let carry = {};
+	let fresh = false;
+	let want = [];
+
+	for (let sid, list in cfg.lists) {
+		sigs[sid] = list_signature(list);
+
+		if (old_sigs[sid] == sigs[sid])
+			push(want, ...ruleset.list_sets(sid));
+		else if (length(list.domains))
+			fresh = true;
+	}
+
+	if (old_sigs['.resolvers'] == sigs['.resolvers'])
+		push(want, 'dns4', 'dns6');
+	else
+		fresh = true;
+
+	for (let rule in rules) {
+		push(want, ...ruleset.addr_sets(rule.sid));
+
+		if (length(rule.nets))
+			push(want, `m_${rule.sid}`);
+	}
+
+	if (table_exists())
+		carry = read_sets(want);
+	else
+		fresh = true;
+
+	for (let name in want)
+		if (match(name, /^(l[46]_|dns[46]$)/) && carry[name] == null)
+			fresh = true;
+
+	let res = nft_apply(ruleset.render(cfg, {
+		lan_devs: health.lan,
+		states,
+		carry,
+		dns4: resolvers.ip4,
+		dns6: resolvers.ip6
+	}));
+
+	if (!res.ok) {
+		push(health.errors, `防火墙规则加载失败: ${res.out}`);
+		log(`nft failed: ${res.out}`);
+		health.table = table_exists();
+
+		return false;
+	}
+
+	health.table = true;
+	write_atomic(SIGS_FILE, sprintf('%J\n', sigs));
+	sync_dnsmasq(fresh);
+
+	// Cut connections of rules that are now in a different, restricting mode.
+	let old_applied = applied;
+	let old_info = info;
+
+	applied = {};
+	info = {};
+
+	for (let rule in rules) {
+		let st = states[rule.sid];
+		let prev = old_applied[rule.sid];
+		let ips = rule_addresses(rule, carry);
+
+		applied[rule.sid] = { key: st.key, mode: st.mode, counted: st.counted };
+		info[rule.sid] = old_info[rule.sid];
+		describe(rule, st, lt);
+		info[rule.sid].addrs = ips;
+
+		if (prev && prev.key == st.key)
+			continue;
+
+		seen[rule.sid] = {};
+		delete acct[rule.sid];
+
+		if (st.mode == 'open')
+			continue;
+
+		for (let ip in uniq([ ...ips, ...static_hosts(rule) ])) {
+			cut_connections(ip);
+			seen[rule.sid][ip] = true;
+		}
+	}
+
+	for (let sid in keys(seen))
+		if (!applied[sid])
+			delete seen[sid];
+
+	for (let sid in keys(acct))
+		if (!applied[sid])
+			delete acct[sid];
+
+	return true;
+}
+
+function reload() {
+	cfg = config.load(UCI_DIR);
+	resolvers = dns.load_resolvers(`${SHARE_DIR}/resolvers.list`);
+
+	if (!cfg.enabled) {
+		remove_everything();
+
+		return true;
+	}
+
+	return full_apply();
+}
+
+// --- the minute tick ---
+
+function account(rule, ips, mono) {
+	let st = applied[rule.sid];
+	let prev = acct[rule.sid];
+
+	if (!st?.counted) {
+		delete acct[rule.sid];
+
+		return;
+	}
+
+	let cur = health.conntrack ? read_connections(ips) : { conns: {}, counted: false };
+	let delta = 0;
+
+	for (let key, bytes in cur.conns) {
+		let before = prev?.conns?.[key];
+
+		delta += (before != null && bytes >= before) ? bytes - before : (prev ? bytes : 0);
+	}
+
+	acct[rule.sid] = { conns: cur.conns, mono };
+
+	if (!prev)
+		return;   // first look after the mode started: nothing to compare with yet
+
+	let elapsed = min(mono - prev.mono, TICK_CAP);
+
+	if (elapsed <= 0)
+		return;
+
+	let active;
+
+	if (!cur.counted)
+		active = true;   // no byte counts to go by: count the time the device may be online
+	else if (cfg.active_bytes <= 0)
+		active = delta > 0;
+	else
+		active = delta >= cfg.active_bytes * elapsed / 60;
+
+	if (active) {
+		usage.used[rule.sid] = (usage.used[rule.sid] ?? 0) + elapsed;
+		usage_dirty = true;
+	}
+
+	if (info[rule.sid]) {
+		info[rule.sid].active = active;
+		info[rule.sid].bytes = delta;
+	}
+}
+
+function maintenance(lt) {
+	let today = sprintf('%04d-%02d-%02d', lt.year, lt.mon, lt.mday);
+
+	if (maint_day == null)
+		maint_day = (lt.hour * 60 + lt.min >= MAINT_MINUTE) ? today : '';
+
+	if (maint_day == today || lt.hour * 60 + lt.min < MAINT_MINUTE)
+		return;
+
+	maint_day = today;
+
+	// Addresses behind a name change over time. Start the lists afresh once a
+	// day so stale addresses do not pile up, and make dnsmasq look everything
+	// up again.
+	let script = '';
+
+	for (let sid in keys(cfg.lists))
+		for (let name in ruleset.list_sets(sid))
+			script += `flush set inet ${ruleset.TABLE} ${name}\n`;
+
+	script += `flush set inet ${ruleset.TABLE} dns4\nflush set inet ${ruleset.TABLE} dns6\n`;
+
+	if (length(resolvers.ip4))
+		script += `add element inet ${ruleset.TABLE} dns4 { ${join(', ', resolvers.ip4)} }\n`;
+
+	if (length(resolvers.ip6))
+		script += `add element inet ${ruleset.TABLE} dns6 { ${join(', ', resolvers.ip6)} }\n`;
+
+	if (nft_apply(script).ok && health.nftset)
+		run(`${DNSMASQ_INIT} reload`);
+}
+
+function tick() {
+	if (!cfg?.enabled)
+		return;
+
+	let now = now_epoch();
+	let mono = clock(true)[0];
+	let lt = localtime(now);
+
+	if (!health.table || !table_exists()) {
+		// somebody removed our table (or it never loaded): put it back
+		if (!full_apply())
+			return;
+	}
+
+	roll_day(now);
+
+	let rules = managed_rules();
+	let want = [];
+
+	for (let rule in rules)
+		push(want, ...ruleset.addr_sets(rule.sid));
+
+	let sets = read_sets(want);
+
+	// 1. count the minute that just passed, under the mode that was in force
+	for (let rule in rules)
+		account(rule, rule_addresses(rule, sets), mono);
+
+	// 2. switch rules whose mode changes now
+	let script = '';
+	let changed = [];
+	let states = {};
+
+	for (let rule in rules) {
+		let st = evaluate(rule, lt);
+		let cur = applied[rule.sid];
+
+		states[rule.sid] = st;
+
+		if (!cur || cur.key != st.key) {
+			script += ruleset.state_cmds(rule.sid, st);
+			push(changed, rule.sid);
+
+			if (st.src == 'quota')
+				usage_saved = -SAVE_EVERY;   // allowance used up: write it down now
+		}
+	}
+
+	if (length(script)) {
+		let res = nft_apply(script);
+
+		if (!res.ok) {
+			log(`nft failed: ${res.out}`);
+			health.table = false;   // rebuilt from scratch on the next tick
+
+			return;
+		}
+	}
+
+	// 3. cut connections: all of them where the mode changed, and those of
+	//    addresses that show up for the first time under a restricting mode
+	for (let rule in rules) {
+		let st = states[rule.sid];
+		let ips = rule_addresses(rule, sets);
+
+		applied[rule.sid] = { key: st.key, mode: st.mode, counted: st.counted };
+		describe(rule, st, lt);
+		info[rule.sid].addrs = ips;
+
+		if (index(changed, rule.sid) >= 0) {
+			seen[rule.sid] = {};
+			delete acct[rule.sid];
+
+			if (st.mode != 'open')
+				ips = uniq([ ...ips, ...static_hosts(rule) ]);
+		}
+
+		if (st.mode == 'open')
+			continue;
+
+		seen[rule.sid] ??= {};
+
+		for (let ip in ips) {
+			if (seen[rule.sid][ip])
+				continue;
+
+			cut_connections(ip);
+			seen[rule.sid][ip] = true;
+		}
+	}
+
+	// 4. housekeeping
+	if (!health.nftset)
+		sync_dnsmasq(false);
+	else if (dns.sync_conf(dns.conf_dirs(UCI_DIR), dns.render_conf(cfg, resolvers.domains)))
+		run(`${DNSMASQ_INIT} restart`);
+
+	maintenance(lt);
+	save_usage(false);
+}
+
+function safe(what, fn) {
+	try {
+		return fn();
+	}
+	catch (e) {
+		log(`${what} failed: ${e.message}\n${e.stacktrace?.[0]?.context ?? ''}`);
+		push(health.errors, `${what}: ${e.message}`);
+
+		return null;
+	}
+}
+
+function schedule_tick() {
+	// shortly after the next full minute, so slots switch on time
+	let delay = (60 - (time() % 60)) * 1000 + 300;
+
+	if (tick_timer)
+		tick_timer.set(delay);
+	else
+		tick_timer = uloop.timer(delay, () => {
+			safe('tick', tick);
+			schedule_tick();
+		});
+}
+
+// --- ubus ---
+
+function status() {
+	let now = now_epoch();
+	let lt = localtime(now);
+	let rules = [];
+
+	for (let rule in (cfg?.rules ?? [])) {
+		let i = info[rule.sid];
+
+		if (config.is_trivial(rule)) {
+			push(rules, {
+				sid: rule.sid,
+				name: rule.name,
+				others: rule.others,
+				mode: 'open',
+				src: 'exempt',
+				devices: [ ...rule.macs, ...map(rule.nets, (n) => n.text) ]
+			});
+
+			continue;
+		}
+
+		push(rules, {
+			...(i ?? { sid: rule.sid, name: rule.name, others: rule.others }),
+			used_sec: usage.used[rule.sid] ?? 0,
+			devices: [ ...rule.macs, ...map(rule.nets, (n) => n.text) ]
+		});
+	}
+
+	return {
+		enabled: cfg?.enabled ?? false,
+		now,
+		time: sprintf('%04d-%02d-%02d %02d:%02d', lt.year, lt.mon, lt.mday, lt.hour, lt.min),
+		wday: lt.wday,
+		day: usage.day,
+		reset_min: cfg?.reset_min ?? 0,
+		table: health.table,
+		nftset: health.nftset,
+		conntrack: health.conntrack,
+		offload: health.offload,
+		lan: health.lan,
+		errors: health.errors,
+		warnings: cfg?.warnings ?? [],
+		rules
+	};
+}
+
+function reset_usage(sid) {
+	if (sid) {
+		delete usage.used[sid];
+		delete acct[sid];
+	}
+	else {
+		usage.used = {};
+		acct = {};
+	}
+
+	usage_dirty = true;
+	save_usage(true);
+	safe('tick', tick);
+}
+
+function main() {
+	fs.mkdir(RUN_DIR);
+	uloop.init();
+
+	bus = UBUS_SOCK ? ubus.connect(UBUS_SOCK) : ubus.connect();
+
+	if (!bus)
+		log(`ubus not available: ${ubus.error()}`);
+
+	load_usage();
+	safe('reload', reload);
+	safe('tick', tick);
+
+	bus?.publish('timectl', {
+		status: {
+			call: function(req) {
+				return status();
+			}
+		},
+		reload: {
+			call: function(req) {
+				let ok = safe('reload', reload);
+
+				safe('tick', tick);
+
+				return { ok: !!ok, errors: health.errors };
+			}
+		},
+		tick: {
+			call: function(req) {
+				safe('tick', tick);
+
+				return { ok: true };
+			}
+		},
+		reset: {
+			args: { rule: '' },
+			call: function(req) {
+				reset_usage(req.args?.rule);
+
+				return { ok: true };
+			}
+		}
+	});
+
+	schedule_tick();
+
+	let quit = () => {
+		save_usage(true);
+		uloop.end();
+	};
+
+	uloop.signal('SIGTERM', quit);
+	uloop.signal('SIGINT', quit);
+	uloop.run();
+}
+
+main();

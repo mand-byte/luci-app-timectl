@@ -1,0 +1,31 @@
+{
+	"admin/services/timectl": {
+		"title": "上网管控",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-timectl" ],
+			"uci": { "timectl": true }
+		}
+	},
+
+	"admin/services/timectl/status": {
+		"title": "状态",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "timectl/status"
+		}
+	},
+
+	"admin/services/timectl/config": {
+		"title": "设置",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "timectl/config"
+		}
+	}
+}

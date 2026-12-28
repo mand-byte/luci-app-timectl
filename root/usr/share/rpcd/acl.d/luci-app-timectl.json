@@ -1,0 +1,18 @@
+{
+	"luci-app-timectl": {
+		"description": "Grant access to timectl (per-device internet time control)",
+		"read": {
+			"ubus": {
+				"timectl": [ "status" ],
+				"luci-rpc": [ "getHostHints" ]
+			},
+			"uci": [ "timectl" ]
+		},
+		"write": {
+			"ubus": {
+				"timectl": [ "reset" ]
+			},
+			"uci": [ "timectl" ]
+		}
+	}
+}

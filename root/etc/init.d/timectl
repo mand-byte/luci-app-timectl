@@ -1,0 +1,75 @@
+#!/bin/sh /etc/rc.common
+# timectl - per-device internet time control
+
+USE_PROCD=1
+START=21
+STOP=89
+
+PROG=/usr/share/timectl/main.uc
+
+is_enabled() {
+	local enabled
+
+	config_load timectl
+	config_get_bool enabled globals enabled 0
+
+	[ "$enabled" = 1 ]
+}
+
+# Remove every trace from the running system: the nft table and the dnsmasq
+# snippet. Used whenever the daemon is not (or no longer) running.
+cleanup() {
+	local dir changed=0
+
+	nft delete table inet timectl 2>/dev/null
+
+	for dir in /tmp/dnsmasq*.d $(uci -q show dhcp | sed -n "s/^dhcp\.[^.]*\.confdir='\([^',]*\).*/\1/p"); do
+		[ -f "$dir/timectl.conf" ] || continue
+		rm -f "$dir/timectl.conf"
+		changed=1
+	done
+
+	[ "$changed" = 1 ] && /etc/init.d/dnsmasq restart >/dev/null 2>&1
+
+	return 0
+}
+
+start_service() {
+	is_enabled || {
+		cleanup
+		return 0
+	}
+
+	mkdir -p /var/run/timectl /etc/timectl
+
+	procd_open_instance timectl
+	procd_set_param command /usr/bin/ucode -S "$PROG"
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_stopped() {
+	# give the daemon a moment to exit so it cannot put the table back
+	sleep 1
+	cleanup
+}
+
+# Changing the settings must not tear the rules down: tell the running daemon
+# to swap the table in one go. Start or stop it only when "enabled" changed.
+reload_service() {
+	if is_enabled && ubus call timectl reload >/dev/null 2>&1; then
+		return 0
+	fi
+
+	stop
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger timectl
+
+	config_load timectl
+	config_list_foreach globals interface procd_add_reload_interface_trigger
+}

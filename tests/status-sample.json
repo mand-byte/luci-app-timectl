@@ -1,0 +1,42 @@
+{
+	"enabled": true,
+	"now": 1798902000,
+	"time": "2027-01-02 15:00",
+	"wday": 6,
+	"day": "2027-01-02",
+	"reset_min": 0,
+	"table": true,
+	"nftset": false,
+	"conntrack": true,
+	"offload": false,
+	"lan": [ "br-lan" ],
+	"errors": [ ],
+	"warnings": [ "域名列表 \"学习\": \"not a domain\" 不是有效的域名或 IP，已忽略" ],
+	"rules": [
+		{
+			"sid": "tablet",
+			"name": "学习平板",
+			"others": false,
+			"mode": "black",
+			"whites": [ ],
+			"blacks": [ "视频" ],
+			"src": "slot",
+			"counted": true,
+			"quota_min": 60,
+			"next": { "dayoff": 0, "minute": 1080 },
+			"addrs": [ "192.168.77.11" ],
+			"active": true,
+			"bytes": 3009630,
+			"used_sec": 725,
+			"devices": [ "02:00:00:00:00:11" ]
+		},
+		{
+			"sid": "parent",
+			"name": "家长手机",
+			"others": false,
+			"mode": "open",
+			"src": "exempt",
+			"devices": [ "02:00:00:00:00:33" ]
+		}
+	]
+}

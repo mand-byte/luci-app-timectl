@@ -1,0 +1,11 @@
+#!/bin/sh
+# The clock was just set by NTP: have timectl look at the time slots again
+# right away instead of at the next full minute.
+
+case "$ACTION" in
+	step|stratum)
+		ubus -t 5 call timectl tick >/dev/null 2>&1
+		;;
+esac
+
+exit 0

@@ -1,0 +1,11 @@
+
+config globals 'globals'
+	option enabled '0'
+	list interface 'lan'
+	option reset_time '00:00'
+	option active_kb '200'
+
+config others 'others'
+	option enabled '0'
+	option default_mode 'open'
+	option quota '0'

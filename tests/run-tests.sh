@@ -1,0 +1,345 @@
+#!/bin/bash
+# End-to-end tests for timectl in network namespaces (see testbed.sh).
+# usage: PATH=<dir with ucode, ubus, ubusd>:$PATH ./run-tests.sh
+#
+# IPv6 checks run only when the kernel has IPv6 enabled.
+
+cd "$(dirname "$0")" || exit 1
+source ./testbed.sh
+
+use_up_allowance() {
+	for i in $(seq 14); do
+		http tablet http://other.test/big >/dev/null
+		sleep 6
+		tc tick >/dev/null
+		[ "$(field tablet src)" = "quota" ] && break
+	done
+}
+
+STUDY_DOMAINS="https://Study.test/some/page|not a domain"
+OTHERS_ENABLED=0
+EXTRA=""
+
+write_config() {
+	{
+		cat <<-'END'
+		config globals 'globals'
+			option enabled '1'
+			list interface 'lan'
+			option reset_time '00:00'
+			option active_kb '50'
+
+		config domainlist 'video'
+			option name '视频'
+			list domain '*.video.test'
+			list domain '198.51.100.40'
+
+		config rule 'tablet'
+			option name '学习平板'
+			list device '02-00-00-00-00-11'
+			option default_mode 'block'
+			option quota '1'
+
+		config slot
+			option rule 'tablet'
+			list day 'mon'
+			list day 'tue'
+			list day 'wed'
+			list day 'thu'
+			list day 'fri'
+			option start '19:00'
+			option stop '21:00'
+			option mode 'white'
+			option list 'study'
+
+		config slot
+			option rule 'tablet'
+			list day 'sat'
+			list day 'sun'
+			option start '14:00'
+			option stop '18:00'
+			option mode 'black'
+			option list 'video'
+
+		config rule 'laptop'
+			option name '笔记本'
+			list device '192.168.77.22'
+			option default_mode 'open'
+
+		config slot
+			option rule 'laptop'
+			option start '22:00'
+			option stop '06:00'
+			option mode 'block'
+
+		config domainlist 'study'
+			option name '学习'
+		END
+		echo "$STUDY_DOMAINS" | tr '|' '\n' | sed "s/.*/\tlist domain '&'/"
+		echo
+		echo "config others 'others'"
+		echo "	option enabled '$OTHERS_ENABLED'"
+		echo "	option default_mode 'block'"
+		echo
+		echo "$EXTRA"
+	} > "$T/uci/timectl"
+}
+
+echo "== set up"
+tb_up > "$T.setup.log" 2>&1
+head -c 3000000 /dev/urandom > "$T/www/big"
+truncate -s 60M "$T/www/huge"                   # too big to sit in a socket buffer
+inet ip addr add 198.51.100.40/32 dev lo
+write_config
+date -d "2026-12-28 12:00" +%s > "$T/now"      # a Monday
+tc_start || exit 1
+
+is "table loaded"                         "$(field tablet mode)" "block"
+is "bad list entry reported"              "$(tc status | grep -c 'not a domain')" "1"
+
+echo "== offline (Monday 12:00, outside every slot)"
+is "tablet: web blocked"                  "$(http tablet http://study.test/)" "000"
+is "tablet: raw IP blocked"               "$(http tablet http://198.51.100.30/)" "000"
+is "tablet: router service blocked"       "$(http tablet http://192.168.77.1:8080/)" "000"
+is "tablet: router answers ping"          "$(tablet ping -c1 -W1 192.168.77.1 | grep -c '1 received')" "1"
+is "tablet: router DNS still answers"     "$(lookup tablet study.test 192.168.77.1)" "198.51.100.10"
+is "tablet: outside DNS refused"          "$(lookup tablet study.test 8.8.8.8 | grep -c '198.51')" "0"
+is "tablet: blocked request fails at once" "$(tablet curl -s -o /dev/null -m 4 -w '%{exitcode}' http://198.51.100.30/)" "7"
+is "laptop (other rule) unaffected"       "$(http laptop http://video.test/)" "200"
+is "guest (no rule) unaffected"           "$(http guest http://video.test/)" "200"
+is "guest: router service reachable"      "$(http guest http://192.168.77.1:8080/)" "200"
+
+echo "== whitelist slot (Monday 19:30)"
+at "2026-12-28 19:30"
+is "state chain"                          "$(state_of tablet)" "jump w_study"
+is "listed site"                          "$(http tablet http://study.test/)" "200"
+is "subdomain of listed site"             "$(http tablet http://cdn.study.test/)" "200"
+is "unlisted site blocked"                "$(http tablet http://other.test/)" "000"
+is "video site blocked"                   "$(http tablet http://video.test/)" "000"
+is "unlisted raw IP blocked"              "$(http tablet http://198.51.100.30/)" "000"
+is "router service blocked"               "$(http tablet http://192.168.77.1:8080/)" "000"
+is "DNS sent to 8.8.8.8 is answered"      "$(lookup tablet redir1.other.test 8.8.8.8)" "198.51.100.30"
+is "same over TCP"                        "$(ip netns exec tc-tablet dig +tcp +short +time=2 +tries=1 redir2.other.test @8.8.8.8 | head -1)" "198.51.100.30"
+is "by the router's own dnsmasq"          "$(grep -c 'query\[A\] redir[12].other.test from 192.168.77.11' "$T/dnsmasq.log")" "2"
+is "allowance not used in whitelist slot" "$(field tablet counted)" "False"
+
+echo "== slot ends (Monday 21:00)"
+at "2026-12-28 20:59"
+is "20:59 still whitelist"                "$(state_of tablet)" "jump w_study"
+at "2026-12-28 21:00"
+is "21:00 offline"                        "$(state_of tablet)" "goto mode_block"
+is "listed site blocked after the slot"   "$(http tablet http://study.test/)" "000"
+
+echo "== blacklist slot with a 1 minute allowance (Saturday 15:00)"
+at "2027-01-02 15:00"
+is "state chain"                          "$(state_of tablet)" "jump b_video"
+is "listed video site blocked"            "$(http tablet http://video.test/)" "000"
+is "its subdomain blocked"                "$(http tablet http://www.video.test/)" "000"
+is "listed IP blocked"                    "$(http tablet http://198.51.100.40/)" "000"
+is "other site allowed"                   "$(http tablet http://other.test/)" "200"
+is "router service allowed"               "$(http tablet http://192.168.77.1:8080/)" "200"
+is "DNS-over-TLS port blocked"            "$(http tablet http://198.51.100.30:853/)" "000"
+is "public resolver address blocked"      "$(http tablet http://8.8.8.8:443/)" "000"
+is "public resolver name blocked"         "$(http tablet http://dns.google:443/)" "000"
+is "DNS sent to 8.8.8.8 is answered by the router" "$(lookup tablet video.test 8.8.8.8)" "198.51.100.20"
+is "laptop may use the public resolver"   "$(http laptop http://8.8.8.8:443/)" "200"
+is "allowance counts in this slot"        "$(field tablet counted)" "True"
+
+echo "   idle for a while: nothing is counted"
+tc tick >/dev/null; sleep 6; tc tick >/dev/null
+is "idle time not counted"                "$(field tablet used_sec)" "0"
+
+echo "   busy until the allowance is gone (takes a bit over a minute)"
+use_up_allowance
+is "allowance used up"                    "$(field tablet src)" "quota"
+is "offline once used up"                 "$(state_of tablet)" "goto mode_block"
+is "other site now blocked"               "$(http tablet http://other.test/)" "000"
+is "usage written to disk"                "$(python3 -c "import json; print(json.load(open('$T/state/state.json'))['used']['tablet'] >= 60)")" "True"
+
+echo "== usage survives a daemon restart, and the clock going backwards"
+tc_stop
+date -d "2027-01-01 15:00" +%s > "$T/now"       # clock behind, as after a reboot without time sync
+tc_start
+at "2027-01-01 15:01"
+is "clock behind: allowance not handed out again" "$(python3 -c "import json; print(json.load(open('$T/state/state.json'))['day'])")" "2027-01-02"
+at "2027-01-02 15:30"
+is "still used up after restart"          "$(field tablet src)" "quota"
+
+echo "== manual reset"
+tc reset '{"rule":"tablet"}' >/dev/null
+is "after reset: blacklist mode again"    "$(state_of tablet)" "jump b_video"
+
+echo "== stopping the service keeps the time used so far"
+for i in 1 2 3; do http tablet http://other.test/big >/dev/null; sleep 6; tc tick >/dev/null; done
+part=$(field tablet used_sec)
+is "some of the allowance is used"        "$([ "${part:-0}" -gt 0 ] && [ "$part" -lt 60 ] && echo yes || echo "no ($part)")" "yes"
+tc_stop
+is "saved when the service stops"         "$(python3 -c "import json; print(json.load(open('$T/state/state.json'))['used'].get('tablet', 0))")" "$part"
+tc_start
+at "2027-01-02 15:31"
+is "and counted on after the start"       "$(field tablet used_sec)" "$part"
+
+echo "== new day"
+use_up_allowance
+is "used up again"                        "$(field tablet src)" "quota"
+at "2027-01-03 14:30"                            # Sunday
+is "next day: allowance is back"          "$(state_of tablet)" "jump b_video"
+is "next day: counter at zero"            "$(field tablet used_sec)" "0"
+
+echo "== overlapping slots: every active slot has to pass, so the blacklist wins over the whitelist"
+EXTRA="config slot
+	option rule 'tablet'
+	list day 'wed'
+	option start '20:00'
+	option stop '22:00'
+	option mode 'black'
+	option list 'video'
+
+config slot
+	option rule 'tablet'
+	list day 'wed'
+	option start '20:30'
+	option stop '20:40'
+	option mode 'block'"
+STUDY_DOMAINS="study.test|video.test"
+write_config
+at "2026-12-30 19:30"                            # a Wednesday
+tc reload >/dev/null
+is "whitelist only: site on the whitelist allowed" "$(http tablet http://video.test/)" "200"
+at "2026-12-30 20:10"
+is "whitelist and blacklist slot together" "$(state_of tablet)" "jump b_video jump w_study"
+is "status says mixed"                    "$(field tablet mode)" "mixed"
+is "site on both lists blocked"           "$(http tablet http://video.test/)" "000"
+is "site on the whitelist only allowed"   "$(http tablet http://study.test/)" "200"
+is "site on neither blocked"              "$(http tablet http://other.test/)" "000"
+is "allowance not counted while a whitelist applies" "$(field tablet counted)" "False"
+at "2026-12-30 20:35"
+is "an offline slot on top beats both"    "$(state_of tablet)" "goto mode_block"
+at "2026-12-30 21:10"
+is "after the whitelist slot only the blacklist is left" "$(state_of tablet)" "jump b_video"
+is "then other sites are allowed"         "$(http tablet http://other.test/)" "200"
+is "and the listed one stays blocked"     "$(http tablet http://video.test/)" "000"
+EXTRA=""
+STUDY_DOMAINS="study.test"
+write_config
+tc reload >/dev/null
+
+echo "== slot across midnight, open connection is cut (laptop, 22:00-06:00 offline)"
+at "2026-12-28 21:59"
+is "21:59 open"                           "$(http laptop http://other.test/)" "200"
+laptop curl -s -o /dev/null --limit-rate 200k -m 30 -w '%{exitcode}' http://other.test/huge > "$T/long.out" 2>/dev/null &
+LONG=$!
+sleep 2
+is "transfer running"                     "$(rt conntrack -L -s 192.168.77.22 2>/dev/null | grep -c 'ESTABLISHED.*dport=80 ')" "1"
+at "2026-12-28 22:00"
+is "22:00 offline"                        "$(state_of laptop)" "goto mode_block"
+is "its connections are gone"             "$(rt conntrack -L -s 192.168.77.22 2>/dev/null | grep -c 'dport=80 ')" "0"
+wait $LONG
+is "transfer was aborted, not completed"  "$([ "$(cat "$T/long.out")" != 0 ] && echo aborted)" "aborted"
+at "2026-12-29 05:59"
+is "05:59 still offline"                  "$(http laptop http://other.test/)" "000"
+at "2026-12-29 06:00"
+is "06:00 open again"                     "$(http laptop http://other.test/)" "200"
+
+echo "== device bound by IPv4: its MAC is learned so IPv6 follows the rule"
+is "MAC learned"                          "$(rt nft list set inet timectl m_laptop | grep -c '02:00:00:00:00:22')" "1"
+if [ "$HAVE_V6" = 1 ]; then
+	at "2026-12-29 23:00"
+	is "IPv6 of the IPv4-bound laptop blocked" "$(http laptop -6 'http://[2001:db8:100::30]/')" "000"
+	is "IPv4 of the laptop blocked as well"    "$(http laptop http://198.51.100.30/)" "000"
+	is "offline device still reaches the router over IPv6 (neighbour discovery, ping)" "$(laptop ping -6 -c1 -W2 fd77::1 | grep -c '1 received')" "1"
+	at "2026-12-29 12:00"
+	is "IPv6 of the laptop open again"         "$(http laptop -6 'http://[2001:db8:100::30]/')" "200"
+	at "2026-12-28 19:30"
+	is "IPv6: listed site allowed"            "$(http tablet -6 http://study.test/)" "200"
+	is "IPv6: unlisted site blocked"          "$(http tablet -6 'http://[2001:db8:100::30]/')" "000"
+	is "IPv6: listed address recorded"        "$(rt nft list set inet timectl l6_study | grep -c 2001:db8:100::10)" "1"
+	is "IPv6: DNS sent to an outside resolver is answered by the router" "$(lookup tablet v6redir.other.test 2001:db8:100::30)" "198.51.100.30"
+	at "2027-01-02 15:00"
+	tc reset >/dev/null
+	is "IPv6: blacklisted site blocked"       "$(http tablet -6 http://video.test/)" "000"
+	is "IPv6: other site allowed"             "$(http tablet -6 http://other.test/)" "200"
+	is "IPv6: public resolver address blocked" "$(rt nft get element inet timectl dns6 '{ 2001:4860:4860::8888 }' >/dev/null 2>&1 && echo listed)" "listed"
+else
+	echo "  skip  IPv6 traffic checks (this kernel has IPv6 disabled)"
+fi
+
+echo "== rule for devices without a rule of their own"
+EXTRA="config rule 'parent'
+	option name '家长手机'
+	list device '02:00:00:00:00:33'
+	option default_mode 'open'"
+OTHERS_ENABLED=1
+write_config
+at "2026-12-28 12:00"
+tc reload >/dev/null
+is "exempt device (all-open rule) online"  "$(http guest http://video.test/)" "200"
+lookup guest viaguest.other.test 8.8.8.8 >/dev/null
+is "exempt device: its DNS is not redirected" "$(grep -c 'viaguest.other.test' "$T/dnsmasq.log")" "0"
+ip netns add tc-new
+add_client tc-new vnw 02:00:00:00:00:44 192.168.77.44 fd77::44 2>/dev/null   # a device nobody configured
+is "unknown device offline"                "$(http new http://other.test/)" "000"
+is "unknown device still gets DNS"         "$(lookup new study.test 192.168.77.1)" "198.51.100.10"
+is "laptop keeps its own rule"             "$(http laptop http://other.test/)" "200"
+OTHERS_ENABLED=0
+write_config
+tc reload >/dev/null
+is "others rule off: unknown device online" "$(http new http://other.test/)" "200"
+ip netns del tc-new
+
+echo "== reload keeps what was learned; a removed table comes back"
+at "2026-12-28 19:30"
+http tablet http://study.test/ >/dev/null
+BEFORE=$(wc -l < "$T/dnsmasq-init.log")
+tc reload >/dev/null
+is "whitelist addresses kept across reload" "$(rt nft list set inet timectl l4_study | grep -c 198.51.100.10)" "1"
+is "listed site still works (name cached on the device)" "$(http tablet --resolve study.test:80:198.51.100.10 http://study.test/)" "200"
+is "dnsmasq left alone on such a reload"   "$(wc -l < "$T/dnsmasq-init.log")" "$BEFORE"
+STUDY_DOMAINS="study.test|other.test"
+write_config
+tc reload >/dev/null
+is "changed list: dnsmasq restarted"       "$(tail -1 "$T/dnsmasq-init.log" | awk '{print $2}')" "restart"
+is "changed list: new site allowed"        "$(http tablet http://other.test/)" "200"
+rt nft delete table inet timectl
+tc tick >/dev/null
+is "table rebuilt after removal"           "$(state_of tablet)" "jump w_study"
+is "and enforcing again"                   "$(http tablet http://video.test/)" "000"
+is "listed site works after rebuild"       "$(http tablet http://study.test/)" "200"
+
+echo "== overlapping lists: a name gets the sets of every list it falls under"
+EXTRA="$EXTRA
+
+config domainlist 'extra'
+	option name '另一个'
+	list domain 'cdn.study.test'"
+write_config
+tc reload >/dev/null
+lookup tablet cdn.study.test 192.168.77.1 >/dev/null
+is "cdn.study.test recorded for list 'extra'" "$(rt nft list set inet timectl l4_extra | grep -c 198.51.100.11)" "1"
+is "and for list 'study' (parent domain)"  "$(rt nft list set inet timectl l4_study | grep -c 198.51.100.11)" "1"
+
+echo "== daily refresh of learned addresses (04:30)"
+at "2026-12-29 04:29"
+tc_stop; tc_start
+lookup tablet study.test 192.168.77.1 >/dev/null
+is "before 04:30: address present"         "$(rt nft list set inet timectl l4_study | grep -c 198.51.100.10)" "1"
+at "2026-12-29 04:30"
+is "at 04:30: list sets emptied"           "$(rt nft list set inet timectl l4_study | grep -c 198.51.100.10)" "0"
+is "public resolver addresses kept"        "$(rt nft list set inet timectl dns4 | grep -c 8.8.8.8)" "1"
+is "dnsmasq told to drop its cache"        "$(tail -1 "$T/dnsmasq-init.log" | awk '{print $2}')" "reload"
+at "2026-12-29 19:30"
+is "listed site resolves and works again"  "$(http tablet http://study.test/)" "200"
+
+echo "== disabling removes everything"
+sed -i "0,/option enabled '1'/ s//option enabled '0'/" "$T/uci/timectl"
+tc reload >/dev/null
+is "table gone"                            "$(rt nft list table inet timectl 2>/dev/null | wc -l)" "0"
+is "dnsmasq snippet gone"                  "$(ls "$T/dnsmasq.d" | wc -l)" "0"
+is "tablet online"                         "$(http tablet http://video.test/)" "200"
+
+echo
+echo "daemon log:"; sed 's/^/  /' "$T/daemon.log"
+echo
+echo "passed: $PASS   failed: $FAIL"
+tb_down
+[ "$FAIL" = 0 ]
