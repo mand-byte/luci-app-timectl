@@ -973,13 +973,21 @@ function main() {
 	safe('reload', reload);
 	safe('tick', tick);
 
+	// LuCI reaches these methods through the web server's ubus endpoint, which
+	// adds the login session to the arguments of every call it passes on. ucode
+	// refuses a call that carries an argument the method does not declare, so
+	// every method declares that one.
+	const session = { ubus_rpc_session: '' };
+
 	bus?.publish('timectl', {
 		status: {
+			args: { ...session },
 			call: function(req) {
 				return status();
 			}
 		},
 		reload: {
+			args: { ...session },
 			call: function(req) {
 				let ok = safe('reload', reload);
 
@@ -989,6 +997,7 @@ function main() {
 			}
 		},
 		tick: {
+			args: { ...session },
 			call: function(req) {
 				safe('tick', tick);
 
@@ -996,7 +1005,7 @@ function main() {
 			}
 		},
 		reset: {
-			args: { rule: '' },
+			args: { rule: '', ...session },
 			call: function(req) {
 				reset_usage(req.args?.rule);
 

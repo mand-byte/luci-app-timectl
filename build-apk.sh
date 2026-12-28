@@ -11,7 +11,7 @@
 set -e
 
 NAME=luci-app-timectl
-VERSION=1.1.0-r1
+VERSION=1.1.0-r2
 DEPENDS="libc luci-base firewall4 dnsmasq-full conntrack ucode-mod-uloop"
 APK=${APK:-apk}
 

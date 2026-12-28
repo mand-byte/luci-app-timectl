@@ -97,6 +97,20 @@ tc_start || exit 1
 
 is "table loaded"                         "$(field tablet mode)" "block"
 
+echo "== the daemon's methods called the way LuCI's web endpoint does (it adds the login session)"
+# uhttpd-mod-ubus and LuCI's own /admin/ubus both add ubus_rpc_session to the
+# arguments of every call they pass on. A page test with a stand-in for rpcd
+# cannot show whether the daemon takes such a call, so ask the real one.
+SESSION='"ubus_rpc_session":"0123456789abcdef0123456789abcdef"'
+answer() { python3 -c "import sys, json; print(json.load(sys.stdin).get('$1'))" 2>/dev/null; }
+is "status (status page)"                 "$(tc status "{$SESSION}" | answer table)" "True"
+is "reset (button on the status page)"    "$(tc reset "{\"rule\":\"tablet\",$SESSION}" | answer ok)" "True"
+is "reset without a rule"                 "$(tc reset "{$SESSION}" | answer ok)" "True"
+is "reload"                               "$(tc reload "{$SESSION}" | answer ok)" "True"
+is "tick"                                 "$(tc tick "{$SESSION}" | answer ok)" "True"
+is "plain calls from the router's shell still work" "$(tc status | answer table) $(tc reset '{"rule":"tablet"}' | answer ok)" "True True"
+is "an argument no method declares is refused" "$(tc status '{"bogus":"1"}' 2>&1 | grep -c 'Invalid argument')" "1"
+
 echo "== how periods and their allowances combine (schedule-test.uc)"
 while read -r verdict name; do
 	if [ "$verdict" = ok ]; then ok "$name"; else bad "$name" "$verdict" "ok"; fi
@@ -267,6 +281,27 @@ is "used up again"                        "$(field tablet src)" "quota"
 at "2027-01-03 14:30"                            # Sunday
 is "next day: allowance is back"          "$(state_of tablet)" "jump b_video"
 is "next day: counter at zero"            "$(quota tablet all used_sec)" "0"
+
+echo "== minutes without a limit type are reported, not silently dropped"
+mkdir -p "$T/half"
+cat > "$T/half/timectl" <<-'END'
+	config domainlist 'video'
+		list domain 'video.test'
+
+	config rule 'tablet'
+		list device '02:00:00:00:00:11'
+		option default_mode 'black'
+		option default_list 'video'
+
+	config slot
+		option rule 'tablet'
+		option start '00:00'
+		option stop '00:00'
+		option mode 'black'
+		option list 'video'
+		option quota '120'
+END
+is "warning shown, period treated as unlimited" "$(ucode -L "$SRC/root/usr/share/ucode/*.uc" -e "import * as config from 'timectl.config'; let c = config.load('$T/half'); print(length(c.warnings), ' ', c.rules[0].slots[0].quota_sec, ' ', index(c.warnings[0], '没有选限时对象') >= 0);")" "1 0 true"
 
 echo "== no video on weekdays, a limited time of it a day at the weekend (allowance on the blacklist)"
 EXTRA="config rule 'pad'

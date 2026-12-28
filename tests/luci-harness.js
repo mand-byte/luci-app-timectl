@@ -63,6 +63,7 @@ const uciStore = {
 const calls = [];   // every uci write the page made
 
 let statusReply = {};
+let resetCode = 0;
 
 function uciValues(config) {
 	const out = {};
@@ -144,12 +145,17 @@ function ubus(object, method, args) {
 			{ interface: 'wan', up: true, proto: 'dhcp', device: 'wan', l3_device: 'wan' }
 		] } ];
 
+	// a number stands for a call the daemon turns down with that ubus code,
+	// null for "no such object" (the daemon is not running)
 	case 'timectl.status':
+		if (typeof statusReply == 'number')
+			return [ statusReply ];
+
 		return statusReply ? [ 0, statusReply ] : [ 4 ];
 
 	case 'timectl.reset':
 		calls.push([ 'reset', args ]);
-		return [ 0, { ok: true } ];
+		return resetCode ? [ resetCode ] : [ 0, { ok: true } ];
 
 	case 'file.list':
 		return [ 0, { entries: [] } ];
@@ -510,11 +516,30 @@ async function main() {
 	click(w, resetBtn);
 	await sleep(500);
 	is('reset button calls the daemon', calls.filter((c) => c[0] == 'reset').map((c) => c[1]), [ { rule: 'tablet' } ]);
+	is('reset: success is announced', /已把“学习平板”今天的已用时长清零/.test(text(doc.body)), true);
+
+	resetCode = 2;
+	click(w, [ ...doc.querySelectorAll('#timectl-status button') ].find((b) => /时长清零/.test(text(b))));
+	await sleep(500);
+	is('reset turned down by the daemon: the page says it failed', /清零没有成功/.test(text(doc.body)), true);
+	resetCode = 0;
+	is('page reports no script errors', errors, []);
 
 	w.close();
 	statusReply = null;
 	w = await openView(port, 'timectl/status');
 	is('daemon not running is explained', /后台服务没有在运行/.test(text(w.document.querySelector('#timectl-status'))), true);
+	w.close();
+
+	// the daemon runs but turns the status call down (ubus code 2, as 1.1.0-r1 did with
+	// the session field): the page must not claim that the service is not running
+	statusReply = 2;
+	w = await openView(port, 'timectl/status');
+
+	const failed = text(w.document.querySelector('#timectl-status'));
+
+	is('failed status call: said so, with the reason', /读不到后台服务的状态/.test(failed) && /ubus code 2/.test(failed), true);
+	is('failed status call: not reported as "not running"', /没有在运行/.test(failed), false);
 	is('page reports no script errors', errors, []);
 	w.close();
 
