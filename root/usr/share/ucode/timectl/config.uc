@@ -106,6 +106,14 @@ export function nets_overlap(a, b) {
 	return !(bytes_cmp(net_last(a), b.bytes) < 0 || bytes_cmp(net_last(b), a.bytes) < 0);
 };
 
+// Is the address (as iptoarr() gives it) inside the network?
+export function net_contains(net, bytes) {
+	if (length(bytes) != length(net.bytes))
+		return false;
+
+	return bytes_cmp(net.bytes, bytes) <= 0 && bytes_cmp(bytes, net_last(net)) <= 0;
+};
+
 // Accepts what people paste: "https://www.Example.com/path", "*.example.com",
 // ".example.com", "example.com:443". Returns the bare lower-case name or null.
 export function norm_domain(s) {
@@ -155,16 +163,59 @@ function parse_mode(sec, mode_opt, list_opt, lists, what, warnings) {
 	return { mode, list: null };
 }
 
+// The daily allowance of a period (see schedule.demand): { quota_sec, scope }.
+// m is the period's mode as parse_mode() returned it. A period has an
+// allowance only when it names what is rationed (the scope option).
+function parse_quota(sec, quota_opt, scope_opt, m, what, warnings) {
+	let none = { quota_sec: 0, scope: null };
+	let scope = sec[scope_opt];
+
+	if (scope == null || scope == '')
+		return none;
+
+	if (scope == 'list') {
+		if (m.mode != 'black') {
+			push(warnings, `${what}: 只有“拦黑名单”才能给名单里的网站限时，这里的限时已忽略`);
+
+			return none;
+		}
+	}
+	else if (scope == 'all') {
+		if (m.mode != 'black' && m.mode != 'open') {
+			push(warnings, `${what}: “只通白名单”和“断网”不计时，这里的限时已忽略`);
+
+			return none;
+		}
+	}
+	else {
+		push(warnings, `${what}: 限时对象 "${scope}" 无效，这里的限时已忽略`);
+
+		return none;
+	}
+
+	let quota = int(sec[quota_opt] ?? 0);
+
+	if (quota != quota || quota <= 0 || quota > 1440) {
+		push(warnings, `${what}: 每日限时的分钟数 "${sec[quota_opt] ?? ''}" 无效（应为 1 到 1440），这里的限时已忽略`);
+
+		return none;
+	}
+
+	return { quota_sec: quota * 60, scope };
+}
+
 function parse_rule(sec, others, lists, warnings) {
 	let sid = sec['.name'];
 	let label = sec.name ?? (others ? '未绑定的设备' : sid);
 	let what = `规则 "${label}"`;
 	let dm = parse_mode({ m: sec.default_mode ?? (others ? 'open' : 'block'), l: sec.default_list },
 	                    'm', 'l', lists, `${what} 的其余时间`, warnings);
-	let quota = int(sec.quota ?? 0);
+	let dq = parse_quota(sec, 'default_quota', 'default_quota_scope', dm, `${what} 的其余时间`, warnings);
 
-	if (quota != quota || quota < 0)
-		quota = 0;
+	// up to 1.0.0 a rule had one allowance for all its periods; the service
+	// converts it when it starts (migrate.sh), which a mere reload does not
+	if (int(sec.quota ?? 0) > 0)
+		push(warnings, `${what}: 旧版的“每日时长”(${sec.quota} 分钟) 还没有转换成新的每日限时，现在没有生效。重启 timectl 服务后会自动转换`);
 
 	let rule = {
 		sid,
@@ -172,9 +223,7 @@ function parse_rule(sec, others, lists, warnings) {
 		others,
 		macs: [],
 		nets: [],
-		default_mode: dm.mode,
-		default_list: dm.list,
-		quota_sec: quota * 60,
+		rest: { mode: dm.mode, list: dm.list, quota_sec: dq.quota_sec, scope: dq.scope },
 		slots: []
 	};
 
@@ -204,7 +253,7 @@ function parse_rule(sec, others, lists, warnings) {
 
 // A rule that never restricts anything: its devices are simply left alone.
 export function is_trivial(rule) {
-	return length(rule.slots) == 0 && rule.default_mode == 'open' && rule.quota_sec == 0;
+	return length(rule.slots) == 0 && rule.rest.mode == 'open' && rule.rest.quota_sec == 0;
 };
 
 export function load(confdir) {
@@ -356,13 +405,16 @@ export function load(confdir) {
 		}
 
 		let m = parse_mode(sec, 'mode', 'list', cfg.lists, what, warnings);
+		let q = parse_quota(sec, 'quota', 'quota_scope', m, what, warnings);
 
 		push(rule.slots, {
 			days: parse_days(sec.day),
 			start,
 			stop,
 			mode: m.mode,
-			list: m.list
+			list: m.list,
+			quota_sec: q.quota_sec,
+			scope: q.scope
 		});
 	});
 

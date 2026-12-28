@@ -1,4 +1,4 @@
-// timectl - schedule and quota evaluation (pure functions, no I/O)
+// timectl - schedule and daily allowance evaluation (pure functions, no I/O)
 'use strict';
 
 export const MODES = [ 'block', 'white', 'black', 'open' ];
@@ -75,16 +75,65 @@ export function slot_active(slot, wday, minute) {
 	return false;
 };
 
+// A period is one time slot, or a rule's "rest of the time":
+//   { mode, list, quota_sec, scope }
+// quota_sec is its daily allowance (0: none) and scope says what is rationed:
+//   'all'   all use of the internet in this period. Once the allowance is used
+//           up the device is offline.
+//   'list'  (blacklist periods) the sites on the list. They stay reachable, and
+//           the time spent on them is counted, until the allowance is used up;
+//           after that they are blocked like any blacklist entry.
+//
+// What the period demands right now, given how much has been used today
+// (used: { class: seconds }): { mode, list } plus
+//   limit  its allowance in seconds
+//   meter  the class of traffic to count against it ("all" or "list:<sid>")
+//   spent  that class, once the allowance has run out
+// mode 'watch' stands for "reachable, but counted".
+// exempt: a whitelist applies at the moment. Such time is neither counted
+// against an allowance for all use nor cut off by it: study time is free.
+export function demand(period, used, exempt) {
+	let d = { mode: period.mode, list: period.list };
+
+	if (!(period.quota_sec > 0))
+		return d;
+
+	let by_list = (period.scope == 'list');
+
+	if (!by_list && exempt)
+		return d;
+
+	let cls = by_list ? `list:${period.list}` : 'all';
+
+	d.limit = period.quota_sec;
+
+	if ((used?.[cls] ?? 0) >= period.quota_sec) {
+		d.spent = cls;
+
+		if (!by_list)
+			d.mode = 'block';
+	}
+	else {
+		d.meter = cls;
+
+		if (by_list)
+			d.mode = 'watch';
+	}
+
+	return d;
+};
+
 // Several demands at once (overlapping slots) are combined so that every one
 // of them has to be satisfied: offline beats everything, a destination must be
 // on every active whitelist and on no active blacklist. So a site that is on a
 // whitelist and on a blacklist at the same time is blocked.
 //
-// Result: { mode, whites, blacks, key }
+// Result: { mode, whites, blacks, watch, key }
 //   mode   block | white | black | mixed (white and black together) | open
+//   watch  lists that are reachable for now and counted (never also in blacks)
 //   key    canonical text of the state, to tell whether anything changed
 export function combine(demands) {
-	let block = false, whites = {}, blacks = {};
+	let block = false, whites = {}, blacks = {}, watch = {};
 
 	for (let d in demands) {
 		switch (d.mode) {
@@ -99,15 +148,25 @@ export function combine(demands) {
 		case 'black':
 			blacks[d.list] = true;
 			break;
+
+		case 'watch':
+			watch[d.list] = true;
+			break;
 		}
 	}
 
-	let st = { mode: 'open', whites: sort(keys(whites)), blacks: sort(keys(blacks)) };
+	let st = {
+		mode: 'open',
+		whites: sort(keys(whites)),
+		blacks: sort(keys(blacks)),
+		watch: sort(filter(keys(watch), (l) => !blacks[l]))
+	};
 
 	if (block) {
 		st.mode = 'block';
 		st.whites = [];
 		st.blacks = [];
+		st.watch = [];
 	}
 	else if (length(st.whites) && length(st.blacks)) {
 		st.mode = 'mixed';
@@ -127,52 +186,59 @@ export function combine(demands) {
 	if (length(st.blacks))
 		st.key += ' b:' + join(',', st.blacks);
 
-	return st;
-};
-
-// What the time slots alone say: all slots active right now combined, or the
-// rule's default when none is.
-export function scheduled(rule, wday, minute) {
-	let active = filter(rule.slots, (sl) => slot_active(sl, wday, minute));
-	let st;
-
-	if (length(active)) {
-		st = combine(active);
-		st.src = 'slot';
-	}
-	else {
-		st = combine([ { mode: rule.default_mode, list: rule.default_list } ]);
-		st.src = 'default';
-	}
+	if (length(st.watch))
+		st.key += ' m:' + join(',', st.watch);
 
 	return st;
 };
 
-// The daily allowance is only used up while no whitelist applies: study time
-// does not eat into it.
+// The modes in which an allowance for all use is counted (and, once used up,
+// takes the device offline).
 export function counted_mode(mode) {
 	return mode == 'black' || mode == 'open';
 };
 
-// Schedule and daily allowance combined: both must pass.
-export function effective(rule, wday, minute, used_sec) {
-	let st = scheduled(rule, wday, minute);
+// The state of a rule at weekday `wday`, minute of day, with `used` seconds
+// spent today per class: all slots active right now combined, or the rule's
+// "rest of the time" when none is. On top of combine()'s result:
+//   src     slot | default | quota (an allowance that ran out shapes the state)
+//   meters  { class: seconds } what is being counted now and against which
+//           allowance (the smallest when several periods ration the same thing)
+//   spent   { class: seconds } allowances that have run out
+export function effective(rule, wday, minute, used) {
+	let active = filter(rule.slots, (sl) => slot_active(sl, wday, minute));
+	let periods = length(active) ? active : [ rule.rest ];
+	let exempt = !counted_mode(combine(periods).mode);
+	let demands = map(periods, (p) => demand(p, used, exempt));
+	let st = combine(demands);
 
-	st.counted = (rule.quota_sec > 0 && counted_mode(st.mode));
+	st.src = length(active) ? 'slot' : 'default';
+	st.meters = {};
+	st.spent = {};
 
-	if (st.counted && (used_sec ?? 0) >= rule.quota_sec) {
-		st = combine([ { mode: 'block' } ]);
-		st.src = 'quota';
-		st.counted = false;
+	for (let d in demands) {
+		if (d.spent) {
+			st.spent[d.spent] = min(st.spent[d.spent] ?? d.limit, d.limit);
+			st.src = 'quota';
+		}
+
+		if (!d.meter)
+			continue;
+
+		// nothing to count where the traffic cannot flow
+		if (d.meter == 'all' ? !counted_mode(st.mode) : index(st.watch, d.list) < 0)
+			continue;
+
+		st.meters[d.meter] = min(st.meters[d.meter] ?? d.limit, d.limit);
 	}
 
 	return st;
 };
 
-// Next time the schedule alone changes, looking a week ahead.
-// Returns { dayoff, minute } or null when the schedule never changes.
+// Next time the schedule alone changes (allowances left aside), looking a week
+// ahead. Returns { dayoff, minute } or null when the schedule never changes.
 export function next_change(rule, wday, minute) {
-	let cur = scheduled(rule, wday, minute);
+	let cur = effective(rule, wday, minute, null);
 	let points = {};
 
 	for (let sl in rule.slots) {
@@ -189,7 +255,7 @@ export function next_change(rule, wday, minute) {
 			if (dayoff == 0 && t <= minute)
 				continue;
 
-			if (scheduled(rule, wd, t).key != cur.key)
+			if (effective(rule, wd, t, null).key != cur.key)
 				return { dayoff, minute: t };
 		}
 	}

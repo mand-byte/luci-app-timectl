@@ -232,6 +232,29 @@ for r in d['rules']:
         print(r.get('$2'))"
 }
 
+# a field of one of a rule's allowances in the status call: quota <rule> <all|list> <field>
+# (prints nothing when the rule has no such allowance running or used up)
+quota() {
+	tc status | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+for r in d['rules']:
+    if r['sid'] == '$1':
+        for q in r.get('quotas', []):
+            if q['what'] == '$2':
+                print(q.get('$3'))"
+}
+
+# seconds of a kind of use a rule has on record on disk: saved <rule> <all|list:name>
+saved() {
+	python3 -c "
+import json
+print(json.load(open('$T/state/state.json'))['used'].get('$1', {}).get('$2', 0))"
+}
+
+# whether a rule's devices are held to the router's DNS right now
+guarded() { rt nft list chain inet timectl "s_$1" 2>/dev/null | grep -c 'jump no_bypass'; }
+
 # the checks in a rule's state chain: "goto mode_block", "jump w_study",
 # "jump b_video jump w_study", "" when everything is allowed
 state_of() { rt nft list chain inet timectl "s_$1" 2>/dev/null | grep -oE 'goto mode_block|jump [wb]_[a-z0-9_]+' | xargs; }

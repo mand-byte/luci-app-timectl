@@ -137,18 +137,46 @@ function addModeOptions(s, modeOpt, listOpt, modeTitle, modeDescr, defMode) {
 	return o;
 }
 
-function addQuotaOption(s) {
-	const o = s.option(form.Value, 'quota', '每日时长（分钟）',
-		'每天在“拦黑名单”和“全放行”模式下最多能用多久，用完就断网到第二天。0 表示不限。“只通白名单”的时间不计入。');
+// The daily allowance of a period: what is rationed, and how many minutes.
+const LIMITS = [
+	[ 'all',  '上网总时长' ],
+	[ 'list', '黑名单里的网站' ]
+];
 
-	o.datatype = 'uinteger';
-	o.default = '0';
-	o.placeholder = '0';
-	o.textvalue = function(section_id) {
-		const v = +(this.cfgvalue(section_id) ?? 0);
+function addLimitOptions(s, modeOpt, scopeOpt, quotaOpt) {
+	let o;
 
-		return v > 0 ? '%d 分钟'.format(v) : '不限';
+	o = s.option(form.ListValue, scopeOpt, '每日限时',
+		'“上网总时长”：这段时间里每天累计上网满限定的分钟数后断网。“黑名单里的网站”：只算访问黑名单里的网站的时间，这些网站每天可以用限定的分钟数，用完后只拦它们，其他网站不受影响。“只通白名单”和“断网”不限时。');
+	o.value('', '不限时');
+	LIMITS.forEach((l) => o.value(l[0], l[1]));
+	o.default = '';
+	o.depends(modeOpt, 'black');
+	o.depends(modeOpt, 'open');
+	o.validate = function(section_id, value) {
+		if (value == 'list' && this.section.formvalue(section_id, modeOpt) != 'black')
+			return '只有“拦黑名单”才能给黑名单里的网站限时';
+
+		return true;
 	};
+	o.textvalue = function(section_id) {
+		const scope = this.cfgvalue(section_id);
+		const minutes = +(uci.get('timectl', section_id, quotaOpt) ?? 0);
+
+		if (!scope || !(minutes > 0))
+			return '不限时';
+
+		return '%s %d 分钟'.format(scope == 'list' ? '黑名单' : '上网', minutes);
+	};
+
+	o = s.option(form.Value, quotaOpt, '每日限时（分钟）',
+		'有流量才计时，待机不算。每天到“每日限时清零时间”重新计。');
+	o.datatype = 'range(1,1440)';
+	o.placeholder = '120';
+	o.rmempty = false;
+	o.modalonly = true;
+	o.depends(scopeOpt, 'all');
+	o.depends(scopeOpt, 'list');
 
 	return o;
 }
@@ -185,8 +213,8 @@ return view.extend({
 		o.default = 'lan';
 		o.rmempty = false;
 
-		o = s.option(form.Value, 'reset_time', '每日时长清零时间',
-			'每天到这个时间，已用时长重新从 0 开始。');
+		o = s.option(form.Value, 'reset_time', '每日限时清零时间',
+			'每天到这个时间，已用的限时重新从 0 开始。');
 		o.default = '00:00';
 		o.placeholder = '00:00';
 		o.rmempty = false;
@@ -195,7 +223,7 @@ return view.extend({
 		};
 
 		o = s.option(form.Value, 'active_kb', '活跃判定（KB/分钟）',
-			'一分钟内流量达到这个数才算“在用”，才计入每日时长；待机时的零星后台流量不计。填 0 表示只要有流量就计。');
+			'一分钟内流量达到这个数才算“在用”，才计入每日限时；待机时的零星后台流量不计。填 0 表示只要有流量就计。');
 		o.datatype = 'uinteger';
 		o.default = '200';
 		o.placeholder = '200';
@@ -203,7 +231,7 @@ return view.extend({
 		/* ---------- 设备规则 ---------- */
 
 		s = m.section(NamedGrid, 'rule', '设备规则',
-			'一条规则管一台或几台设备。先建规则，再到“时间段”页给它划时间。一条没有时间段、其余时间为“全放行”、不限时长的规则等于白名单设备：完全不管它。');
+			'一条规则管一台或几台设备。先建规则，再到“时间段”页给它划时间。一条没有时间段、其余时间为“全放行”、不限时的规则等于白名单设备：完全不管它。');
 		s.idprefix = 'r';
 		s.addremove = true;
 		s.anonymous = true;
@@ -251,12 +279,12 @@ return view.extend({
 
 		addModeOptions(s, 'default_mode', 'default_list', '其余时间',
 			'不在任何时间段里时用哪种模式。', 'block');
-		addQuotaOption(s);
+		addLimitOptions(s, 'default_mode', 'default_quota_scope', 'default_quota');
 
 		/* ---------- 时间段 ---------- */
 
 		s = m.section(form.GridSection, 'slot', '时间段',
-			'每个时间段属于一条规则，并指定一种模式。结束时间早于开始时间表示跨到第二天，开始和结束相同表示全天。同一条规则的时间段重叠时取最严的：有“断网”就断网；白名单和黑名单同时生效时，只有在白名单里、又不在黑名单里的网站能上。');
+			'每个时间段属于一条规则，并指定一种模式，还可以给它设每日限时。结束时间早于开始时间表示跨到第二天，开始和结束相同表示全天。同一条规则的时间段重叠时取最严的：有“断网”就断网；白名单和黑名单同时生效时，只有在白名单里、又不在黑名单里的网站能上。');
 		s.addremove = true;
 		s.anonymous = true;
 		s.nodescriptions = true;
@@ -294,6 +322,7 @@ return view.extend({
 		};
 
 		addModeOptions(s, 'mode', 'list', '模式', null, 'white');
+		addLimitOptions(s, 'mode', 'quota_scope', 'quota');
 
 		/* ---------- 域名列表 ---------- */
 
@@ -341,7 +370,7 @@ return view.extend({
 
 		addModeOptions(s, 'default_mode', 'default_list', '其余时间',
 			'不在任何时间段里时用哪种模式。', 'open');
-		addQuotaOption(s);
+		addLimitOptions(s, 'default_mode', 'default_quota_scope', 'default_quota');
 
 		return m.render();
 	}
