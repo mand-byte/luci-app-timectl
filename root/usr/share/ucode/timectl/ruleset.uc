@@ -11,6 +11,8 @@
 //       otherwise a list of checks that each either refuse the packet or
 //       return: b_<list> refuses what is on a blacklist, w_<list> refuses
 //       what is not on a whitelist. A packet that survives them all passes.
+//       A list with a daily allowance left is not checked here (its sites are
+//       reachable); the daemon counts the time spent on them from conntrack.
 //   nat_pre (nat, prerouting): DNS of managed devices is redirected to the
 //   router so the domain lists (filled by dnsmasq) hold whatever DNS server
 //   the device is set to.
@@ -53,9 +55,21 @@ function map_decl(name, type_name, flags, elems) {
 	return out + elements(elems) + '\t}\n\n';
 }
 
+// Does the state depend on the device looking names up through the router?
+// True for blacklists, and for lists that are reachable but counted: what the
+// device resolves elsewhere is neither blocked nor counted.
+function needs_dns_guard(st) {
+	return length(st.blacks) > 0 || length(st.watch) > 0;
+}
+
+// Does the state restrict or watch the device at all?
+export function restricting(st) {
+	return st != null && (st.mode != 'open' || needs_dns_guard(st));
+};
+
 // Rules of the per-rule state chain for a given state (see schedule.combine).
 export function state_rules(st) {
-	if (!st || st.mode == 'open')
+	if (!restricting(st))
 		return [];
 
 	if (st.mode == 'block')
@@ -70,7 +84,7 @@ export function state_rules(st) {
 	// DNS may go anywhere: nat_pre sends it to the router's dnsmasq
 	push(rules, 'meta l4proto { tcp, udp } th dport 53 accept');
 
-	if (length(st.blacks))
+	if (needs_dns_guard(st))
 		push(rules, 'jump no_bypass');
 
 	for (let list in st.blacks)

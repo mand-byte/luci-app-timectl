@@ -9,26 +9,79 @@
 	"nftset": false,
 	"conntrack": true,
 	"offload": false,
-	"lan": [ "br-lan" ],
-	"errors": [ ],
-	"warnings": [ "域名列表 \"学习\": \"not a domain\" 不是有效的域名或 IP，已忽略" ],
+	"lan": [
+		"br-lan"
+	],
+	"errors": [],
+	"warnings": [
+		"域名列表 \"学习\": \"not a domain\" 不是有效的域名或 IP，已忽略"
+	],
 	"rules": [
 		{
 			"sid": "tablet",
 			"name": "学习平板",
 			"others": false,
 			"mode": "black",
-			"whites": [ ],
-			"blacks": [ "视频" ],
+			"whites": [],
+			"blacks": [
+				"游戏"
+			],
+			"watch": [
+				"视频"
+			],
 			"src": "slot",
-			"counted": true,
-			"quota_min": 60,
-			"next": { "dayoff": 0, "minute": 1080 },
-			"addrs": [ "192.168.77.11" ],
-			"active": true,
-			"bytes": 3009630,
-			"used_sec": 725,
-			"devices": [ "02:00:00:00:00:11" ]
+			"next": {
+				"dayoff": 0,
+				"minute": 1080
+			},
+			"addrs": [
+				"192.168.77.11"
+			],
+			"quotas": [
+				{
+					"what": "list",
+					"list": "视频",
+					"limit_min": 120,
+					"used_sec": 725,
+					"spent": false,
+					"active": true,
+					"bytes": 3009630
+				}
+			],
+			"devices": [
+				"02:00:00:00:00:11"
+			]
+		},
+		{
+			"sid": "laptop",
+			"name": "笔记本",
+			"others": false,
+			"mode": "block",
+			"whites": [],
+			"blacks": [],
+			"watch": [],
+			"src": "quota",
+			"next": {
+				"dayoff": 1,
+				"minute": 0
+			},
+			"addrs": [
+				"192.168.77.22"
+			],
+			"quotas": [
+				{
+					"what": "all",
+					"list": null,
+					"limit_min": 60,
+					"used_sec": 3600,
+					"spent": true,
+					"active": false,
+					"bytes": 0
+				}
+			],
+			"devices": [
+				"192.168.77.22"
+			]
 		},
 		{
 			"sid": "parent",
@@ -36,7 +89,9 @@
 			"others": false,
 			"mode": "open",
 			"src": "exempt",
-			"devices": [ "02:00:00:00:00:33" ]
+			"devices": [
+				"02:00:00:00:00:33"
+			]
 		}
 	]
 }

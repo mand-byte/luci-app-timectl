@@ -27,39 +27,54 @@ function hhmm(minutes) {
 function modeText(rule) {
 	const white = '只通白名单（%s）'.format((rule.whites ?? []).join('、'));
 	const black = '拦黑名单（%s）'.format((rule.blacks ?? []).join('、'));
+	let text;
 
 	switch (rule.mode) {
-	case 'block': return '断网';
-	case 'open':  return '全放行';
-	case 'white': return white;
-	case 'black': return black;
-	case 'mixed': return white + '，并' + black;
+	case 'block': text = '断网'; break;
+	case 'open':  text = '全放行'; break;
+	case 'white': text = white; break;
+	case 'black': text = black; break;
+	case 'mixed': text = white + '，并' + black; break;
+	default:      return rule.mode ?? '-';
 	}
 
-	return rule.mode ?? '-';
+	// lists that are reachable for now, with the time on them being counted
+	if ((rule.watch ?? []).length)
+		text += '，%s 限时可用'.format(rule.watch.join('、'));
+
+	return text;
 }
 
 function reasonText(rule) {
 	switch (rule.src) {
 	case 'slot':    return '在时间段内';
 	case 'default': return '不在任何时间段';
-	case 'quota':   return '今日时长已用完';
+	case 'quota':   return '今日限时已用完';
 	case 'exempt':  return '不管控';
 	}
 
 	return '-';
 }
 
+// One line per allowance that is running or has run out.
 function usageText(rule) {
-	if (!rule.quota_min)
-		return '不限';
+	const quotas = rule.quotas ?? [];
 
-	let text = '%d / %d 分钟'.format(Math.floor((rule.used_sec ?? 0) / 60), rule.quota_min);
+	if (!quotas.length)
+		return '-';
 
-	if (rule.counted)
-		text += rule.active ? '，正在计时' : '，空闲不计时';
+	return quotas.map(function(q) {
+		let text = '%s：%d / %d 分钟'.format(
+			q.what == 'list' ? (q.list ?? '名单') : '上网',
+			Math.floor((q.used_sec ?? 0) / 60), q.limit_min);
 
-	return text;
+		if (q.spent)
+			text += '，已用完';
+		else
+			text += q.active ? '，正在计时' : '，空闲不计时';
+
+		return text;
+	}).join('\n');
 }
 
 function nextText(rule, st) {
@@ -126,7 +141,7 @@ return view.extend({
 			out.push(alertBox('danger', '当前的 dnsmasq 不支持 nftset，白名单和黑名单不会生效（白名单时段会全部断网，黑名单时段拦不住）。请把 dnsmasq 换成 dnsmasq-full。'));
 
 		if (!st.conntrack)
-			out.push(alertBox('warning', '没有找到 conntrack 工具：到点不能切断已经打开的连接，每日时长会按“可上网的时间”全部计入。请安装 conntrack。'));
+			out.push(alertBox('warning', '没有找到 conntrack 工具：到点不能切断已经打开的连接，每日限时也量不了流量，会把限时生效的时间全部计入。请安装 conntrack。'));
 
 		for (let w of (st.warnings ?? []))
 			out.push(alertBox('warning', w));
@@ -141,7 +156,7 @@ return view.extend({
 				E('td', { 'class': 'td left' }, [ (st.lan ?? []).join(', ') || '-' ])
 			]),
 			E('tr', { 'class': 'tr' }, [
-				E('td', { 'class': 'td left' }, [ '每日时长清零时间' ]),
+				E('td', { 'class': 'td left' }, [ '每日限时清零时间' ]),
 				E('td', { 'class': 'td left' }, [ hhmm(st.reset_min ?? 0) ])
 			])
 		]));
@@ -152,7 +167,7 @@ return view.extend({
 				E('th', { 'class': 'th' }, [ '设备' ]),
 				E('th', { 'class': 'th' }, [ '当前' ]),
 				E('th', { 'class': 'th' }, [ '原因' ]),
-				E('th', { 'class': 'th' }, [ '今日时长' ]),
+				E('th', { 'class': 'th' }, [ '今日限时' ]),
 				E('th', { 'class': 'th' }, [ '下次变化' ]),
 				E('th', { 'class': 'th' }, [ '在用地址' ]),
 				E('th', { 'class': 'th cbi-section-actions' }, [ '' ])
@@ -168,11 +183,11 @@ return view.extend({
 				E('td', { 'class': 'td', 'data-title': '设备' }, [ devices.join('\n') || '-' ]),
 				E('td', { 'class': 'td', 'data-title': '当前' }, [ E('strong', {}, [ modeText(rule) ]) ]),
 				E('td', { 'class': 'td', 'data-title': '原因' }, [ reasonText(rule) ]),
-				E('td', { 'class': 'td', 'data-title': '今日时长' }, [ rule.src == 'exempt' ? '-' : usageText(rule) ]),
+				E('td', { 'class': 'td', 'data-title': '今日限时' }, [ rule.src == 'exempt' ? '-' : usageText(rule) ]),
 				E('td', { 'class': 'td', 'data-title': '下次变化' }, [ nextText(rule, st) ]),
 				E('td', { 'class': 'td', 'data-title': '在用地址' }, [ addrs.length ? addrs.join('\n') : '-' ]),
 				E('td', { 'class': 'td cbi-section-actions' }, [
-					rule.quota_min ? E('button', {
+					(rule.quotas ?? []).length ? E('button', {
 						'class': 'cbi-button cbi-button-action',
 						'click': ui.createHandlerFn(this, 'handleClearUsage', rule.sid, rule.name ?? rule.sid)
 					}, [ '时长清零' ]) : ''
@@ -198,7 +213,7 @@ return view.extend({
 		return E([], [
 			E('h2', {}, [ '上网管控' ]),
 			E('div', { 'class': 'cbi-map-descr' }, [
-				'每条规则现在处于哪种模式、今天用了多少时长。每分钟整点切换一次。'
+				'每条规则现在处于哪种模式、今天的限时用了多少。每分钟整点切换一次。'
 			]),
 			E('div', { 'id': 'timectl-status' }, this.renderStatus(st))
 		]);

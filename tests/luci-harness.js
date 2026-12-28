@@ -44,7 +44,7 @@ function sec(type, name, values) {
 const uciStore = {
 	timectl: [
 		sec('globals', 'globals', { enabled: '0', interface: [ 'lan' ], reset_time: '00:00', active_kb: '200' }),
-		sec('others', 'others', { enabled: '0', default_mode: 'open', quota: '0' })
+		sec('others', 'others', { enabled: '0', default_mode: 'open' })
 	],
 	network: [
 		sec('interface', 'loopback', { device: 'lo', proto: 'static', ipaddr: '127.0.0.1' }),
@@ -342,14 +342,36 @@ async function main() {
 	await sleep(200);
 	is('device added to the list', [ ...dev.querySelectorAll('.item') ].map((i) => i.querySelector('input[type="hidden"]')?.value ?? text(i)), [ '02:00:00:00:00:11' ]);
 
+	const hidden = (name) => field(w, modal, name).classList.contains('hidden');
+	const choose = async (name, value) => {
+		const sel = field(w, modal, name).querySelector('select');
+
+		sel.value = value;
+		sel.dispatchEvent(new w.Event('change', { bubbles: true }));
+		await sleep(200);
+	};
+
 	is('default mode preselected: offline', field(w, modal, 'default_mode').querySelector('select').value, 'block');
-	setInput(w, field(w, modal, 'quota').querySelector('input'), '60');
+	is('offline: no daily limit offered', hidden('default_quota_scope'), true);
+	await choose('default_mode', 'open');
+	is('open: daily limit offered, none preselected', [ hidden('default_quota_scope'), field(w, modal, 'default_quota_scope').querySelector('select').value ], [ false, '' ]);
+	is('no limit: no minutes asked', hidden('default_quota'), true);
+	await choose('default_quota_scope', 'list');
+	await sleep(100);
+	is('limit on listed sites refused without a blacklist', !!field(w, modal, 'default_quota_scope').querySelector('.cbi-input-invalid'), true);
+	await choose('default_quota_scope', 'all');
+	is('limit chosen: minutes asked', hidden('default_quota'), false);
+	setInput(w, field(w, modal, 'default_quota').querySelector('input'), '0');
+	await sleep(100);
+	is('0 minutes flagged', field(w, modal, 'default_quota').querySelector('input').classList.contains('cbi-input-invalid'), true);
+	setInput(w, field(w, modal, 'default_quota').querySelector('input'), '60');
+	await sleep(100);
 	await modalSave(w);
 
 	const ruleId = w.L.uci.sections('timectl', 'rule')[0]?.['.name'];
 
 	is('rule got a generated name', /^r[0-9a-f]{8}$/.test(ruleId), true);
-	is('rule row', /学习平板/.test(text(section('rule'))) && /断网/.test(text(section('rule'))) && /60 分钟/.test(text(section('rule'))), true);
+	is('rule row', /学习平板/.test(text(section('rule'))) && /全放行/.test(text(section('rule'))) && /上网 60 分钟/.test(text(section('rule'))), true);
 
 	// --- add a time slot for that rule
 	click(w, addBtn('slot'));
@@ -375,8 +397,25 @@ async function main() {
 	const listSel = field(w, modal, 'list').querySelector('select');
 
 	is('slot: new list is selectable', [ ...listSel.options ].map((o) => o.textContent), [ '学习网站' ]);
+	is('whitelist slot: no daily limit offered', hidden('quota_scope'), true);
 	await modalSave(w);
 	is('slot row', /学习平板/.test(text(section('slot'))) && /19:00/.test(text(section('slot'))) && /只通白名单/.test(text(section('slot'))) && /学习网站/.test(text(section('slot'))) && /每天/.test(text(section('slot'))), true);
+
+	// --- a second slot: the blacklist with a daily time on the listed sites
+	click(w, addBtn('slot'));
+	await sleep(500);
+	modal = doc.querySelector('#modal_overlay .modal, .modal');
+	await choose('rule', ruleId);
+	setInput(w, field(w, modal, 'start').querySelector('input'), '00:00');
+	setInput(w, field(w, modal, 'stop').querySelector('input'), '00:00');
+	await choose('mode', 'black');
+	is('blacklist slot: daily limit offered', hidden('quota_scope'), false);
+	await choose('quota_scope', 'list');
+	is('limit on the listed sites accepted with a blacklist', !!field(w, modal, 'quota_scope').querySelector('.cbi-input-invalid'), false);
+	setInput(w, field(w, modal, 'quota').querySelector('input'), '120');
+	await sleep(100);
+	await modalSave(w);
+	is('blacklist slot row shows its limit', /拦黑名单/.test(text(section('slot'))) && /黑名单 120 分钟/.test(text(section('slot'))), true);
 
 	// --- save the page
 	await w.theView.handleSave();
@@ -387,8 +426,11 @@ async function main() {
 
 	is('saved: domain list', [ byType('domainlist').name, byType('domainlist').values ], [ listId, { name: '学习网站', domain: [ 'example.com' ] } ]);
 	is('saved: rule', [ byType('rule').name, byType('rule').values ],
-		[ ruleId, { enabled: '1', name: '学习平板', device: [ '02:00:00:00:00:11' ], default_mode: 'block', quota: '60' } ]);
-	is('saved: slot', byType('slot').values, { rule: ruleId, start: '19:00', stop: '21:00', mode: 'white', list: listId });
+		[ ruleId, { enabled: '1', name: '学习平板', device: [ '02:00:00:00:00:11' ], default_mode: 'open', default_quota_scope: 'all', default_quota: '60' } ]);
+	is('saved: slots', added.filter((a) => a.type == 'slot').map((a) => a.values), [
+		{ rule: ruleId, start: '19:00', stop: '21:00', mode: 'white', list: listId },
+		{ rule: ruleId, start: '00:00', stop: '00:00', mode: 'black', list: listId, quota_scope: 'list', quota: '120' }
+	]);
 	is('page reports no script errors', errors, []);
 
 	// --- deleting the rule takes its slot along
@@ -404,8 +446,44 @@ async function main() {
 	await sleep(500);
 	await w.theView.handleSave();
 	await sleep(500);
-	is('deleting a rule deletes its slots', calls.filter((c) => c[0] == 'delete').length, 2);
+	is('deleting a rule deletes its slots', calls.filter((c) => c[0] == 'delete').length, 3);
 	is('no slot left', uciStore.timectl.filter((s) => s['.type'] == 'slot').length, 0);
+	is('page reports no script errors', errors, []);
+	w.close();
+
+	// --- settings as converted from 1.0.0 (one total limit on every period):
+	//     take the limit off the rest of the time, put the slot's on the listed sites
+	uciStore.timectl.push(
+		sec('domainlist', 'lvideo', { name: '视频流', domain: [ 'video.example' ] }),
+		sec('rule', 'rpad', { enabled: '1', name: '学习平板', device: [ '02:00:00:00:00:11' ],
+			default_mode: 'black', default_list: 'lvideo', default_quota_scope: 'all', default_quota: '120' }),
+		sec('slot', 'sweekend', { rule: 'rpad', day: [ 'sat', 'sun' ], start: '00:00', stop: '00:00',
+			mode: 'black', list: 'lvideo', quota_scope: 'all', quota: '120' }));
+	calls.length = 0;
+	w = await openView(port, 'timectl/config');
+	doc = w.document;
+
+	const stored = (name) => uciStore.timectl.find((x) => x['.name'] == name);
+	const edit = async (type) => {
+		click(w, [ ...section(type).querySelectorAll('button') ].find((b) => /Edit|编辑/.test(text(b))));
+		await sleep(500);
+		modal = doc.querySelector('#modal_overlay .modal, .modal');
+	};
+
+	is('converted rule row shows the total limit', /上网 120 分钟/.test(text(section('rule'))), true);
+	await edit('rule');
+	is('rule dialog shows the saved limit', [ field(w, modal, 'default_quota_scope').querySelector('select').value,
+		field(w, modal, 'default_quota').querySelector('input').value ], [ 'all', '120' ]);
+	await choose('default_quota_scope', '');
+	await modalSave(w);
+	await edit('slot');
+	await choose('quota_scope', 'list');
+	await modalSave(w);
+	await w.theView.handleSave();
+	await sleep(500);
+	is('rule: limit taken off, minutes removed with it', [ stored('rpad').default_quota_scope, stored('rpad').default_quota ], [ undefined, undefined ]);
+	is('slot: the limit is now on the listed sites', [ stored('sweekend').quota_scope, stored('sweekend').quota ], [ 'list', '120' ]);
+	is('rows show it', /不限时/.test(text(section('rule'))) && /黑名单 120 分钟/.test(text(section('slot'))), true);
 	is('page reports no script errors', errors, []);
 	w.close();
 
@@ -419,8 +497,9 @@ async function main() {
 	const body = text(doc.querySelector('#timectl-status'));
 
 	is('router time shown', /2027-01-02 15:00 周六/.test(body), true);
-	is('rule row with mode and list', /学习平板/.test(body) && /拦黑名单（视频）/.test(body), true);
-	is('allowance shown', /12 \/ 60 分钟，正在计时/.test(body), true);
+	is('rule row with mode and list', /学习平板/.test(body) && /拦黑名单（游戏），视频 限时可用/.test(body), true);
+	is('running allowance shown', /视频：12 \/ 120 分钟，正在计时/.test(body), true);
+	is('used-up allowance shown', /笔记本/.test(body) && /断网/.test(body) && /今日限时已用完/.test(body) && /上网：60 \/ 60 分钟，已用完/.test(body), true);
 	is('next change shown', /今天 18:00/.test(body), true);
 	is('exempt rule shown', /家长手机/.test(body) && /不管控/.test(body), true);
 	is('config warning shown', /不是有效的域名/.test(body), true);

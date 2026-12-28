@@ -11,7 +11,7 @@
 set -e
 
 NAME=luci-app-timectl
-VERSION=1.0.0-r2
+VERSION=1.1.0-r1
 DEPENDS="libc luci-base firewall4 dnsmasq-full conntrack ucode-mod-uloop"
 APK=${APK:-apk}
 
@@ -50,6 +50,7 @@ default_postinst
 	rm -f /tmp/luci-indexcache.*
 	rm -rf /tmp/luci-modulecache/
 	/etc/init.d/rpcd reload 2>/dev/null
+	[ "\${PKG_UPGRADE}" != "1" ] || /etc/init.d/timectl restart 2>/dev/null
 	exit 0
 }
 EOF

@@ -38,6 +38,9 @@ cleanup() {
 }
 
 start_service() {
+	# settings saved by an older version are converted first
+	sh /usr/share/timectl/migrate.sh
+
 	is_enabled || {
 		cleanup
 		return 0

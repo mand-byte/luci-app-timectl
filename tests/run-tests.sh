@@ -38,7 +38,6 @@ write_config() {
 			option name '学习平板'
 			list device '02-00-00-00-00-11'
 			option default_mode 'block'
-			option quota '1'
 
 		config slot
 			option rule 'tablet'
@@ -60,6 +59,8 @@ write_config() {
 			option stop '18:00'
 			option mode 'black'
 			option list 'video'
+			option quota_scope 'all'
+			option quota '1'
 
 		config rule 'laptop'
 			option name '笔记本'
@@ -95,6 +96,79 @@ date -d "2026-12-28 12:00" +%s > "$T/now"      # a Monday
 tc_start || exit 1
 
 is "table loaded"                         "$(field tablet mode)" "block"
+
+echo "== how periods and their allowances combine (schedule-test.uc)"
+while read -r verdict name; do
+	if [ "$verdict" = ok ]; then ok "$name"; else bad "$name" "$verdict" "ok"; fi
+done < <(ucode -L "$SRC/root/usr/share/ucode/*.uc" ./schedule-test.uc 2>&1)
+
+echo "== settings saved by 1.0.0 (one allowance per rule) are converted when the service starts"
+M="$T/migrate"
+mkdir -p "$M/cfg" "$M/save" "$M/bin"
+cat > "$M/cfg/timectl" <<-'END'
+	config domainlist 'video'
+		list domain 'video.test'
+
+	config domainlist 'study'
+		list domain 'study.test'
+
+	config rule 'tablet'
+		list device '02:00:00:00:00:11'
+		option default_mode 'black'
+		option default_list 'video'
+		option quota '120'
+
+	config slot 'weekend'
+		option rule 'tablet'
+		option start '08:00'
+		option stop '20:00'
+		option mode 'black'
+		option list 'video'
+
+	config slot 'lesson'
+		option rule 'tablet'
+		option start '08:00'
+		option stop '20:00'
+		option mode 'white'
+		option list 'study'
+
+	config rule 'laptop'
+		list device '192.168.77.22'
+		option default_mode 'block'
+		option quota '30'
+
+	config slot 'free'
+		option rule 'laptop'
+		option start '08:00'
+		option stop '20:00'
+		option mode 'open'
+
+	config rule 'phone'
+		list device '02:00:00:00:00:33'
+		option default_mode 'open'
+		option quota '0'
+
+	config others 'others'
+		option enabled '0'
+		option quota '45'
+END
+printf '#!/bin/sh\nexec %s -c %s -t %s "$@"\n' "$(command -v uci)" "$M/cfg" "$M/save" > "$M/bin/uci"
+chmod +x "$M/bin/uci"
+SH=sh; busybox ash -c true 2>/dev/null && SH="busybox ash"      # the router's shell where there is one
+migrate() { (cd "$M" && PATH="$M/bin:$PATH" $SH "$SRC/root/usr/share/timectl/migrate.sh"); }
+u() { "$M/bin/uci" -q get "timectl.$1" || echo "-"; }
+migrate
+is "rule: old option removed"             "$(u tablet.quota)" "-"
+is "rule: moved to 'the rest of the time'" "$(u tablet.default_quota) $(u tablet.default_quota_scope)" "120 all"
+is "its blacklist slot gets it too"       "$(u weekend.quota) $(u weekend.quota_scope)" "120 all"
+is "its whitelist slot does not (never counted there)" "$(u lesson.quota)" "-"
+is "offline by default: only the open slot gets it" "$(u laptop.default_quota) $(u free.quota) $(u free.quota_scope)" "- 30 all"
+is "a rule without a limit stays without" "$(u phone.quota) $(u phone.default_quota)" "- -"
+is "the rule for unbound devices as well" "$(u others.quota) $(u others.default_quota) $(u others.default_quota_scope)" "- 45 all"
+before=$(md5sum < "$M/cfg/timectl")
+migrate
+is "running it again changes nothing"     "$(md5sum < "$M/cfg/timectl")" "$before"
+is "the converted settings load without warnings" "$(ucode -L "$SRC/root/usr/share/ucode/*.uc" -e "import * as config from 'timectl.config'; let c = config.load('$M/cfg'); let r = c.rules[0]; print(length(c.warnings), ' ', r.rest.quota_sec, ' ', r.rest.scope, ' ', r.slots[0].quota_sec, ' ', r.slots[0].scope, ' ', r.slots[1].quota_sec);")" "0 7200 all 7200 all 0"
 is "bad list entry reported"              "$(tc status | grep -c 'not a domain')" "1"
 
 echo "== offline (Monday 12:00, outside every slot)"
@@ -121,7 +195,7 @@ is "router service blocked"               "$(http tablet http://192.168.77.1:808
 is "DNS sent to 8.8.8.8 is answered"      "$(lookup tablet redir1.other.test 8.8.8.8)" "198.51.100.30"
 is "same over TCP"                        "$(ip netns exec tc-tablet dig +tcp +short +time=2 +tries=1 redir2.other.test @8.8.8.8 | head -1)" "198.51.100.30"
 is "by the router's own dnsmasq"          "$(grep -c 'query\[A\] redir[12].other.test from 192.168.77.11' "$T/dnsmasq.log")" "2"
-is "allowance not used in whitelist slot" "$(field tablet counted)" "False"
+is "nothing is rationed in a whitelist slot" "$(field tablet quotas)" "[]"
 
 echo "== slot ends (Monday 21:00)"
 at "2026-12-28 20:59"
@@ -130,7 +204,7 @@ at "2026-12-28 21:00"
 is "21:00 offline"                        "$(state_of tablet)" "goto mode_block"
 is "listed site blocked after the slot"   "$(http tablet http://study.test/)" "000"
 
-echo "== blacklist slot with a 1 minute allowance (Saturday 15:00)"
+echo "== blacklist slot with 1 minute of use a day, offline after that (Saturday 15:00)"
 at "2027-01-02 15:00"
 is "state chain"                          "$(state_of tablet)" "jump b_video"
 is "listed video site blocked"            "$(http tablet http://video.test/)" "000"
@@ -143,27 +217,35 @@ is "public resolver address blocked"      "$(http tablet http://8.8.8.8:443/)" "
 is "public resolver name blocked"         "$(http tablet http://dns.google:443/)" "000"
 is "DNS sent to 8.8.8.8 is answered by the router" "$(lookup tablet video.test 8.8.8.8)" "198.51.100.20"
 is "laptop may use the public resolver"   "$(http laptop http://8.8.8.8:443/)" "200"
-is "allowance counts in this slot"        "$(field tablet counted)" "True"
+is "the slot's allowance is running"      "$(quota tablet all limit_min) $(quota tablet all spent)" "1 False"
 
 echo "   idle for a while: nothing is counted"
 tc tick >/dev/null; sleep 6; tc tick >/dev/null
-is "idle time not counted"                "$(field tablet used_sec)" "0"
+is "idle time not counted"                "$(quota tablet all used_sec)" "0"
 
 echo "   busy until the allowance is gone (takes a bit over a minute)"
 use_up_allowance
 is "allowance used up"                    "$(field tablet src)" "quota"
 is "offline once used up"                 "$(state_of tablet)" "goto mode_block"
 is "other site now blocked"               "$(http tablet http://other.test/)" "000"
-is "usage written to disk"                "$(python3 -c "import json; print(json.load(open('$T/state/state.json'))['used']['tablet'] >= 60)")" "True"
+is "status shows it as used up"           "$(quota tablet all spent)" "True"
+is "usage written to disk"                "$([ "$(saved tablet all)" -ge 60 ] && echo yes)" "yes"
 
 echo "== usage survives a daemon restart, and the clock going backwards"
 tc_stop
+# as 1.0.0 wrote the file: one number per rule, for all its use
+python3 -c "
+import json
+p = '$T/state/state.json'
+d = json.load(open(p))
+d['used'] = { k: v['all'] for k, v in d['used'].items() }
+json.dump(d, open(p, 'w'))"
 date -d "2027-01-01 15:00" +%s > "$T/now"       # clock behind, as after a reboot without time sync
 tc_start
 at "2027-01-01 15:01"
 is "clock behind: allowance not handed out again" "$(python3 -c "import json; print(json.load(open('$T/state/state.json'))['day'])")" "2027-01-02"
 at "2027-01-02 15:30"
-is "still used up after restart"          "$(field tablet src)" "quota"
+is "still used up after restart (usage file of 1.0.0 read)" "$(field tablet src)" "quota"
 
 echo "== manual reset"
 tc reset '{"rule":"tablet"}' >/dev/null
@@ -171,20 +253,106 @@ is "after reset: blacklist mode again"    "$(state_of tablet)" "jump b_video"
 
 echo "== stopping the service keeps the time used so far"
 for i in 1 2 3; do http tablet http://other.test/big >/dev/null; sleep 6; tc tick >/dev/null; done
-part=$(field tablet used_sec)
+part=$(quota tablet all used_sec)
 is "some of the allowance is used"        "$([ "${part:-0}" -gt 0 ] && [ "$part" -lt 60 ] && echo yes || echo "no ($part)")" "yes"
 tc_stop
-is "saved when the service stops"         "$(python3 -c "import json; print(json.load(open('$T/state/state.json'))['used'].get('tablet', 0))")" "$part"
+is "saved when the service stops"         "$(saved tablet all)" "$part"
 tc_start
 at "2027-01-02 15:31"
-is "and counted on after the start"       "$(field tablet used_sec)" "$part"
+is "and counted on after the start"       "$(quota tablet all used_sec)" "$part"
 
 echo "== new day"
 use_up_allowance
 is "used up again"                        "$(field tablet src)" "quota"
 at "2027-01-03 14:30"                            # Sunday
 is "next day: allowance is back"          "$(state_of tablet)" "jump b_video"
-is "next day: counter at zero"            "$(field tablet used_sec)" "0"
+is "next day: counter at zero"            "$(quota tablet all used_sec)" "0"
+
+echo "== no video on weekdays, a limited time of it a day at the weekend (allowance on the blacklist)"
+EXTRA="config rule 'pad'
+	option name '平板'
+	list device '02:00:00:00:00:33'
+	option default_mode 'black'
+	option default_list 'video'
+
+config slot
+	option rule 'pad'
+	list day 'sat'
+	list day 'sun'
+	option start '00:00'
+	option stop '00:00'
+	option mode 'black'
+	option list 'video'
+	option quota_scope 'list'
+	option quota '1'"
+write_config
+at "2027-01-04 12:00"                            # a Monday
+tc reload >/dev/null
+http guest http://other.test/ >/dev/null         # first contact, so the daemon knows the address
+is "weekday: blacklist"                   "$(state_of pad)" "jump b_video"
+is "weekday: video blocked"               "$(http guest http://video.test/)" "000"
+is "weekday: other site allowed"          "$(http guest http://other.test/)" "200"
+is "weekday: nothing is rationed"         "$(field pad quotas)" "[]"
+at "2027-01-09 10:00"                            # Saturday
+is "weekend: the list is not blocked for now" "$(state_of pad)" ""
+is "weekend: status says open"            "$(field pad mode)" "open"
+is "weekend: with the list on the clock"  "$(field pad watch)" "['视频']"
+is "weekend: still held to the router's DNS" "$(guarded pad)" "1"
+is "weekend: video site reachable"        "$(http guest http://video.test/)" "200"
+is "weekend: listed address reachable"    "$(http guest http://198.51.100.40/)" "200"
+is "weekend: public resolver still blocked" "$(http guest http://8.8.8.8:443/)" "000"
+
+echo "   only time on the listed sites is counted"
+tc tick >/dev/null
+http guest http://other.test/big >/dev/null; sleep 6; tc tick >/dev/null
+is "busy on another site: nothing counted" "$(quota pad list used_sec)" "0"
+is "and shown as idle"                    "$(quota pad list active)" "False"
+# the "in use" mark tells of the last tick, and the daemon's own minute tick
+# may fall between ours and the look at the status: allow a second go
+for try in 1 2; do
+	http guest http://video.test/big >/dev/null; sleep 6; tc tick >/dev/null
+	used=$(quota pad list used_sec)
+	in_use=$(quota pad list active)
+	[ "$in_use" = "True" ] && break
+done
+is "busy on a listed site: counted"       "$([ "${used:-0}" -ge 5 ] && echo counted || echo "no (${used:-nothing})")" "counted"
+is "and shown as in use"                  "$in_use" "True"
+http guest http://198.51.100.40/big >/dev/null; sleep 6; tc tick >/dev/null
+is "a listed address without a name counts too" "$([ "$(quota pad list used_sec)" -gt "${used:-0}" ] && echo counted)" "counted"
+is "all other use is not rationed"        "$(quota pad all used_sec)" ""
+
+echo "   watching until the allowance is gone (about a minute)"
+guest curl -s -o /dev/null --limit-rate 300k -m 150 -w '%{exitcode}' http://video.test/huge > "$T/video.out" 2>/dev/null &
+VIDEO=$!
+for i in $(seq 16); do
+	sleep 6
+	tc tick >/dev/null
+	[ "$(field pad src)" = "quota" ] && break
+done
+is "allowance used up"                    "$(field pad src)" "quota"
+is "from then on the list is blocked"     "$(state_of pad)" "jump b_video"
+wait $VIDEO
+is "the video being watched is cut off"   "$([ "$(cat "$T/video.out")" != 0 ] && echo aborted)" "aborted"
+is "video site blocked"                   "$(http guest http://video.test/)" "000"
+is "listed address blocked"               "$(http guest http://198.51.100.40/)" "000"
+is "other sites still allowed"            "$(http guest http://other.test/)" "200"
+is "status shows it as used up"           "$(quota pad list spent)" "True"
+is "usage written to disk"                "$([ "$(saved pad list:video)" -ge 60 ] && echo yes)" "yes"
+is "the tablet's own allowance is untouched" "$(saved tablet all)" "0"
+
+echo "   reset by hand, and the next day"
+tc reset '{"rule":"pad"}' >/dev/null
+is "after a reset the list is reachable again" "$(http guest http://video.test/)" "200"
+tc tick >/dev/null
+http guest http://video.test/big >/dev/null; sleep 6; tc tick >/dev/null
+is "some of the new allowance is used"    "$([ "$(quota pad list used_sec)" -gt 0 ] && echo yes)" "yes"
+at "2027-01-10 09:00"                            # Sunday
+is "Sunday: a fresh allowance"            "$(quota pad list used_sec) $(quota pad list spent)" "0 False"
+is "Sunday: video reachable"              "$(http guest http://video.test/)" "200"
+at "2027-01-11 00:00"                            # Monday
+is "Monday 00:00: video blocked again"    "$(state_of pad)" "jump b_video"
+is "and it is"                            "$(http guest http://video.test/)" "000"
+EXTRA=""
 
 echo "== overlapping slots: every active slot has to pass, so the blacklist wins over the whitelist"
 EXTRA="config slot
@@ -212,7 +380,7 @@ is "status says mixed"                    "$(field tablet mode)" "mixed"
 is "site on both lists blocked"           "$(http tablet http://video.test/)" "000"
 is "site on the whitelist only allowed"   "$(http tablet http://study.test/)" "200"
 is "site on neither blocked"              "$(http tablet http://other.test/)" "000"
-is "allowance not counted while a whitelist applies" "$(field tablet counted)" "False"
+is "nothing rationed while a whitelist applies" "$(field tablet quotas)" "[]"
 at "2026-12-30 20:35"
 is "an offline slot on top beats both"    "$(state_of tablet)" "goto mode_block"
 at "2026-12-30 21:10"
