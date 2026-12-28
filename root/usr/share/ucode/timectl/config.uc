@@ -170,8 +170,13 @@ function parse_quota(sec, quota_opt, scope_opt, m, what, warnings) {
 	let none = { quota_sec: 0, scope: null };
 	let scope = sec[scope_opt];
 
-	if (scope == null || scope == '')
+	if (scope == null || scope == '') {
+		// the settings page removes the minutes together with the type
+		if (int(sec[quota_opt] ?? 0) > 0)
+			push(warnings, `${what}: 填了每日限时的分钟数 (${sec[quota_opt]})，但没有选限时对象，现在按不限时处理。到设置页把这里的每日限时重新选一次`);
+
 		return none;
+	}
 
 	if (scope == 'list') {
 		if (m.mode != 'black') {

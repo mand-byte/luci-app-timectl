@@ -9,14 +9,28 @@
 const callStatus = rpc.declare({
 	object: 'timectl',
 	method: 'status',
-	expect: { '': {} }
+	expect: { '': {} },
+	reject: true
 });
 
 const callReset = rpc.declare({
 	object: 'timectl',
 	method: 'reset',
-	params: [ 'rule' ]
+	params: [ 'rule' ],
+	reject: true
 });
+
+// The daemon's status. When the call fails, tell "there is no such object on
+// ubus" (the daemon is not running: ubus code 4, or error -32000 from the web
+// server's ubus endpoint) from any other failure. That one is kept as
+// { failure: text }, so the page says what went wrong instead of guessing.
+function readStatus() {
+	return callStatus().catch(function(e) {
+		const msg = String(e?.message ?? e);
+
+		return /ubus code 4\b|error -32000\b/.test(msg) ? {} : { failure: msg };
+	});
+}
 
 const WDAYS = [ '', '周一', '周二', '周三', '周四', '周五', '周六', '周日' ];
 
@@ -100,7 +114,7 @@ function alertBox(cls, text) {
 return view.extend({
 	load: function() {
 		return Promise.all([
-			L.resolveDefault(callStatus(), {}),
+			readStatus(),
 			uci.load('timectl')
 		]);
 	},
@@ -110,11 +124,13 @@ return view.extend({
 			ui.addNotification(null, E('p', {}, [ '已把“%s”今天的已用时长清零。'.format(name) ]), 'info');
 
 			return this.refresh();
-		}, this));
+		}, this)).catch(function(e) {
+			ui.addNotification(null, E('p', {}, [ '清零没有成功：%s'.format(String(e?.message ?? e)) ]), 'danger');
+		});
 	},
 
 	refresh: function() {
-		return L.resolveDefault(callStatus(), {}).then(L.bind(function(st) {
+		return readStatus().then(L.bind(function(st) {
 			let node = document.getElementById('timectl-status');
 
 			if (node)
@@ -125,6 +141,12 @@ return view.extend({
 	renderStatus: function(st) {
 		let enabled = (uci.get('timectl', 'globals', 'enabled') == '1');
 		let out = [];
+
+		if (st.failure != null) {
+			out.push(alertBox('danger', '读不到后台服务的状态，所以这里显示不了。管控是否在生效要另外确认（在路由器上执行 ubus call timectl status）。错误信息：%s'.format(st.failure)));
+
+			return out;
+		}
 
 		if (st.time == null) {
 			out.push(alertBox(enabled ? 'warning' : 'notice', enabled
